@@ -102,11 +102,19 @@ An empty or null name disables that publisher. Use distinct names and construct 
 
 ## 5. 配置示例 / Configuration Example
 
-以下为 `User/xrobot.yaml` 双实例示例。将 `local/DMimu` 替换为实际锁定的模块 ID。使用单个实例时保留对应项。 / Replace the example module ID with the actual locked ID. Keep either or both entries. A complete parameter mapping is shown for XRobot 1.0.1.
+在 BSP 根目录执行以下命令。已配置 jie-modules 源时跳过第一行。 / Run these commands in the BSP root. Skip the first line if the index is already configured.
+
+```sh
+xrobot source add-source https://xiaoshuaijie.github.io/jie-modules/index.yaml
+xrobot module add xiaoshuaijie/DMimu@same-or-dev
+xrobot setup
+```
+
+索引将仓库 [dm_imu](https://github.com/xiaoshuaijie/dm_imu) 映射为 `xiaoshuaijie/DMimu`。在 `User/xrobot.yaml` 中按需选用以下实例，再运行 `xrobot gen`。 / The index maps the dm_imu repository to `xiaoshuaijie/DMimu`. Add either or both instances to `User/xrobot.yaml`, then run `xrobot gen`.
 
 ```yaml
 modules:
-  - module: local/DMimu
+  - module: xiaoshuaijie/DMimu
     id: imu_can
     args:
       - can_bus: can2
@@ -127,7 +135,7 @@ modules:
           task_stack_depth: 2048
           thread_priority: LibXR::Thread::Priority::HIGH
           cmd_name: "dmimu"
-  - module: local/DMimu
+  - module: xiaoshuaijie/DMimu
     id: imu_485
     args:
       - uart: usart2
@@ -162,9 +170,9 @@ modules:
 Requires LibXR, Eigen and C++20. Provide at least 24 bytes of TX capacity and preferably 128 bytes or more for RX. Match the sensor and host serial settings.
 
 **硬件 DE / Hardware DE**
-本工程 `usart2`、`usart3` 由 CubeMX 使用 `HAL_RS485Ex_Init` 配置。保留 `baudrate: 0` 和 `de_pin: nullptr`，模块不会调用 `SetConfig()` 或操作 GPIO。
+若 BSP 已通过 `HAL_RS485Ex_Init` 配置硬件 DE，保留 `baudrate: 0` 和 `de_pin: nullptr`，模块不会调用 `SetConfig()` 或操作 GPIO。
 
-Keep the defaults on USART2 and USART3 to retain the BSP's 921600 baud hardware DE setup. A positive baudrate explicitly requests UART reconfiguration.
+Use `baudrate: 0` and `de_pin: nullptr` to preserve the BSP's hardware DE and baud rate. A positive baudrate explicitly requests UART reconfiguration.
 
 **软件 DE / Software DE**
 为普通 UART 单独配置高有效推挽输出，传入 `de_pin: '&RS485_DE'`，名称需与实际注册的 GPIO 一致。关闭此链路的硬件 DE。保留 BSP 波特率时将 `de_baudrate` 设为真实线速。写入前拉高 DE，驱动接收数据后按 8N1 保持 `ceil(240000000 / baud)` 微秒，再拉低。921600 时约 261 µs。写入失败立即拉低。

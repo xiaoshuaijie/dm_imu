@@ -5,8 +5,72 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# module-ci.yml@v1 derives dm_imu.hpp from github.repository. Use the same
+# constructor probe with the package ID declared by jie-modules instead.
 jobs:
   build:
-    uses: xrobot-org/XRobot/.github/workflows/module-ci.yml@v1
-    with:
-      template-args: '[]'
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/xrobot-org/docker-image-linux:main
+      options: --user 0
+    env:
+      MODULE_ID: ${{ github.repository_owner }}/DMimu
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Modules/${{ env.MODULE_ID }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Resolve XRobot and LibXR branches
+        run: |
+          branch=${GITHUB_BASE_REF:-$GITHUB_REF_NAME}
+          if [[ $GITHUB_REF_TYPE == tag ]]; then branch=master; fi
+          for repo in XRobot libxr; do
+            ref=$branch
+            if git ls-remote --exit-code --heads "https://github.com/xrobot-org/$repo.git" "refs/heads/$branch" >/dev/null; then
+              :
+            else
+              [[ $? == 2 ]] || exit 1
+              ref=dev
+            fi
+            git clone --depth 1 --branch "$ref" --recurse-submodules "https://github.com/xrobot-org/$repo.git" "$repo"
+          done
+      - name: Generate the constructor probe
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libgpiod-dev
+          python3 -m pip install ./XRobot
+          git config --global --add safe.directory "$PWD/Modules/$MODULE_ID"
+          head=$(git -C "Modules/$MODULE_ID" rev-parse HEAD)
+          repo=$(git -C "Modules/$MODULE_ID" remote get-url origin)
+          printf 'modules:\n  - id: %s\n    repo: %s\n' "$MODULE_ID" "$repo" > Modules/index.yaml
+          printf 'sources:\n  - url: index.yaml\n' > Modules/sources.yaml
+          printf 'modules:\n  - %s@%s\n' "$MODULE_ID" "$head" > Modules/modules.yaml
+          xrobot check-module "$MODULE_ID" -o module_check.cpp
+      - name: Compile against LibXR on Linux
+        run: |
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.16)
+          project(dm_imu_check LANGUAGES C CXX ASM)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(LIBXR_SYSTEM linux CACHE STRING "")
+          set(LIBXR_DRIVER linux CACHE STRING "")
+          set(LIBXR_PRINT_INTEGER_ENABLE_64BIT ON CACHE BOOL "")
+          set(LIBXR_PRINT_FLOAT_ENABLE_DOUBLE ON CACHE BOOL "")
+          set(LIBXR_PRINT_ENABLE_POINTER ON CACHE BOOL "")
+          add_subdirectory(libxr)
+          include(Modules/CMakeLists.txt)
+          add_library(module_check OBJECT module_check.cpp)
+          target_link_libraries(module_check PRIVATE xr)
+          CMAKE
+          cmake -S . -B build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO='-O2 -g' -DCMAKE_CXX_FLAGS_RELWITHDEBINFO='-O2 -g' \
+            -DLIBXR_DEBUG_BUILD=ON
+          cmake --build build --parallel 2
