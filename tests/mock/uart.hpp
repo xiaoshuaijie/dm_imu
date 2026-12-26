@@ -1,4 +1,6 @@
 #pragma once
+#include <deque>
+
 #include "libxr.hpp"
 namespace LibXR
 {
@@ -17,11 +19,16 @@ struct UART
   ErrorCode SetConfig(Config) { return ErrorCode::OK; }
   struct Port
   {
+    std::deque<uint8_t> queued;
     bool Readable() { return true; }
     bool Writable() { return true; }
-    size_t Size() { return 0; }
-    size_t Capacity() { return 128; }
-    ErrorCode ClearQueuedData() { return ErrorCode::OK; }
+    size_t Size() { return queued.size(); }
+    size_t Capacity() { return 512; }
+    ErrorCode ClearQueuedData()
+    {
+      queued.clear();
+      return ErrorCode::OK;
+    }
   } port;
   Port *read_port_ = &port, *write_port_ = &port;
   std::array<uint8_t, 24> frame{};
@@ -38,6 +45,20 @@ struct UART
     ++writes;
     return ErrorCode::OK;
   }
-  ErrorCode Read(Data, ReadOperation&) { return ErrorCode::FAILED; }
+  struct Buffer
+  {
+    uint8_t* p;
+    size_t n;
+  };
+  ErrorCode Read(Buffer buf, ReadOperation&)
+  {
+    assert(buf.n && buf.n <= port.Size());
+    for (size_t i = 0; i < buf.n; ++i)
+    {
+      buf.p[i] = port.queued.front();
+      port.queued.pop_front();
+    }
+    return ErrorCode::OK;
+  }
 };
 }  // namespace LibXR

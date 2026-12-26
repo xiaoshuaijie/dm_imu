@@ -739,9 +739,20 @@ class DMimuRS485 : public DMimuOutput
       case State::LISTEN:
         // Cover the longest previous period (1000 ms) and power-up. Any byte,
         // including junk or an incomplete header, restarts the silence timer.
-        if (stop_unconfirmed_ || now - last_rx_ms_ < QUIET_MS ||
-            now - phase_ms_ < RETRY_MS || uart_.read_port_->Size())
+        if (now - last_rx_ms_ < QUIET_MS || now - phase_ms_ < RETRY_MS ||
+            uart_.read_port_->Size())
           return 10;
+        if (stop_unconfirmed_)
+        {
+          // The sensor may have stopped but its ACK was lost. After silence
+          // retry only the idempotent stop, never configure without its ACK.
+          active_.state = State::STOP;
+          active_.stop_armed = true;
+          phase_ms_ = now;
+          used_ = 0;
+          SendStop();
+          return 10;
+        }
         Configure();
         break;
       case State::STOP:
@@ -821,6 +832,11 @@ class DMimuRS485 : public DMimuOutput
       return;
     }
     active_.stop_delay_us = age;
+    SendStop();
+  }
+
+  void SendStop()
+  {
     const Frame stop{DataType::CMD, cfg_.slave_id, uint8_t(CmdRid::ACTIVE_MODE),
                      Op::WRITE};
     if (Transmit(stop) != Error::OK)
@@ -881,8 +897,14 @@ class DMimuRS485 : public DMimuOutput
     const uint32_t target = ReportPeriodUs();
     const bool on_time = previous_complete_ && period >= target - PERIOD_TOLERANCE_US &&
                          period <= target + PERIOD_TOLERANCE_US;
-    previous_complete_ = complete;
-    if (complete && on_time)
+    // Multiple buffered pairs have parse-time spacing, not wire spacing.
+    // Keep publishing in STREAM but require fresh pairs to judge cadence.
+    previous_complete_ = complete && at_end && !backlogged_;
+    if (complete && !previous_complete_)
+    {
+      good_ = wrong_ = 0;
+    }
+    else if (complete && on_time)
     {
       wrong_ = 0;
       if (good_ < 3) ++good_;
@@ -1052,14 +1074,15 @@ class DMimuRS485 : public DMimuOutput
     else
       ++stats_.rx_bad;
   }
-  void Drain()
+  void Drain(bool queued_before_probe = false)
   {
     uint8_t buf[64];
     size_t remaining = uart_.read_port_->Size();
     if (cfg_.enable_active_pair && remaining)
     {
       last_rx_ms_ = Now();
-      fresh_rx_ = event_size_ == remaining;
+      fresh_rx_ = !queued_before_probe && event_size_ == remaining;
+      backlogged_ = !fresh_rx_ || remaining + used_ > 2 * FRAME_LEN;
     }
     while (remaining)
     {
@@ -1151,7 +1174,7 @@ class DMimuRS485 : public DMimuOutput
   static void OnReady(bool in_isr, DMimuRS485* self, Error)
   {
     self->rx_event_us_ = LibXR::Timebase::GetMicroseconds();
-    self->event_size_ = in_isr ? self->uart_.read_port_->Size() : 0;
+    self->event_size_ = self->uart_.read_port_->Size();
     self->ready_.PostFromCallback(in_isr);
   }
 
@@ -1162,6 +1185,8 @@ class DMimuRS485 : public DMimuOutput
     while (true)
     {
       // A timed-out semaphore wait leaves the zero-length read armed.
+      // A probe on queued bytes may call OnReady inline with a stale tail.
+      const bool queued = uart_.read_port_->Size() != 0;
       if (uart_.Read({nullptr, 0}, probe) != Error::OK)
       {
         LibXR::Thread::Sleep(1);
@@ -1170,7 +1195,7 @@ class DMimuRS485 : public DMimuOutput
       while (ready_.Wait(Poll()) != Error::OK)
       {
       }
-      Drain();
+      Drain(queued);
     }
   }
 
@@ -1256,7 +1281,7 @@ class DMimuRS485 : public DMimuOutput
   size_t event_size_ = 0;
   uint32_t phase_ms_ = 0, last_rx_ms_ = 0, lost_ms_ = 0;
   uint8_t step_ = 0, good_ = 0, wrong_ = 0;
-  bool have_gyro_ = false, disconnected_ = false, fresh_rx_ = false;
+  bool have_gyro_ = false, disconnected_ = false, fresh_rx_ = false, backlogged_ = false;
   bool previous_complete_ = false, stop_unconfirmed_ = false, pause_on_stop_ = false;
   std::optional<Transaction> pending_, inflight_;
   std::optional<Frame> result_;

@@ -85,6 +85,35 @@ void CheckPeriod(int ms)
 #endif
   printf("PASS %dms writes, ACK, cadence, publish, offline\n", ms);
 }
+void QueuePair(UART& uart)
+{
+  Driver::Frame frame;
+  for (int rid : {1, 2})
+  {
+    frame.rid = rid;
+    frame.ack = rid == 1 ? Driver::Ack::GROUP_FRAME : Driver::Ack::GROUP_LAST;
+    const auto bytes = Driver::BuildFrame(frame);
+    auto& queue = uart.port.queued;
+    queue.insert(queue.end(), bytes.begin(), bytes.end());
+  }
+}
+
+void CheckBacklog()
+{
+  UART uart;
+  Clock::us = 0;
+  Driver driver(uart, ActiveParams(1));
+  for (int i = 1; i <= 4; ++i) PairAt(driver, i * 1000);
+  for (int i = 0; i < 10; ++i) QueuePair(uart);
+  Clock::us = 14000;
+  Driver::OnReady(true, &driver, Driver::Error::OK);
+  driver.Drain();
+  assert(driver.GetActiveStats().state == Driver::State::STREAM);
+  assert(driver.GetActiveStats().valid_groups == 11 && uart.writes == 0);
+  for (int i = 15; i <= 19; ++i) PairAt(driver, i * 1000);
+  assert(driver.GetActiveStats().fault == Driver::Fault::NONE);
+}
+
 void CheckStopAndReconfigure()
 {
   UART uart;
@@ -93,19 +122,31 @@ void CheckStopAndReconfigure()
   // An existing 1 ms stream must be stopped before writing a 2 ms interval.
   for (int i = 1; i <= 4; i++) PairAt(driver, i * 1000);
   assert(driver.GetActiveStats().state == Driver::State::STOP && uart.writes == 0);
-  driver.fresh_rx_ = true;
-  driver.rx_event_us_ = 5000;
-  PairAt(driver, 5000);
+  for (bool stale : {true, false})
+  {
+    QueuePair(uart);
+    Clock::us += 1000;
+    Driver::OnReady(false, &driver, Driver::Error::OK);
+    driver.Drain(stale);
+    if (stale) assert(uart.writes == 0);
+  }
   Driver::Frame stop;
   assert(uart.writes == 1 &&
          Driver::ParseFrame(uart.frame, 1, stop) == Driver::Error::OK);
   assert(stop.rid == 6 && stop.op == Driver::Op::WRITE && Driver::ResultU32(stop) == 0);
+  Clock::us += 100000;
+  driver.Poll();
+  assert(driver.GetActiveStats().fault == Driver::Fault::STOP_TIMEOUT);
+  Clock::us += 1899000;
   driver.Poll();
   assert(uart.writes == 1);
+  Clock::us += 1000;
+  driver.Poll();
+  assert(uart.writes == 2 && uart.frame == Driver::BuildFrame(stop));
   Feed(driver, stop);
   assert(driver.GetActiveStats().state == Driver::State::CONFIGURE);
   driver.Poll();
-  assert(uart.writes == 2 && uart.frame[3] == 0x20);
+  assert(uart.writes == 3 && uart.frame[3] == 0x20);
   Clock::us += 16000;
   driver.Poll();
   assert(driver.GetActiveStats().fault == Driver::Fault::ACK_TIMEOUT);
@@ -113,6 +154,7 @@ void CheckStopAndReconfigure()
 
 int main()
 {
+  CheckBacklog();
   CheckStopAndReconfigure();
   for (int ms : {1, 2, 5, 10, 250, 500, 1000}) CheckPeriod(ms);
   for (int ms : {0, 1001})

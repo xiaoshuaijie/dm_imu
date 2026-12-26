@@ -127,6 +127,8 @@ For 500 Hz, set `auto_cycle_gap_ms: 2`, regenerate, build and flash the selected
   检查 ACK 和扩展寄存器返回值。不发 SAVE。共享输出周期及位图会影响同一设备的其他接口。
 - 检测到其他上报配置时，只在校验通过的最新组尾请求停发。串口回调到提交停发的时间
   保留在 `stop_delay_us`，它不含中断延迟及实际 TX 启动时间。未收到停发 ACK 时不发配置。
+  若设备已停发但应答丢失，连续静默 2 s 后只重发停发命令，确认后才继续配置或进入手动暂停。
+  已积压的双帧不参与周期判定，已进入接收状态时仍按顺序发布有效组。
   设置事务合计限时 500 ms，开启后给设备最多 15 s 等待输出，失败后重新监听。
 - 仅接受角速度 RID 1 / 0x80 后接欧拉角 RID 2 / 0x81，收齐间隔不超过 600 µs。
   两条 Topic 共用第二帧收齐时的本地时间戳。无组序号，无法证明传感器内部同时采样，
@@ -139,6 +141,8 @@ For 500 Hz, set `auto_cycle_gap_ms: 2`, regenerate, build and flash the selected
 Use a dedicated RS485 link at 2 Mbps or above. Set `enable_active_pair: true` and
 `enable_auto_cycle: false`. The worker accepts four consecutive pairs before publishing.
 If the existing stream differs, it waits for a stop ACK before reconfiguration.
+After a lost ACK and two seconds of silence it retries only the stop command.
+Buffered pairs cannot trigger a rate change based on their parsing timestamps.
 No settings are saved. Regular commands return BUSY. Disable motor output before
 using `dmimu stop` and check for state 6 before switching to polling firmware.
 
