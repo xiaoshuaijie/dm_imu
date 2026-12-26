@@ -10,6 +10,7 @@ Each static instance runs one CAN or RS485 worker. Both drivers can also be incl
 | --- | --- |
 | `dmimu` | 显示帮助 / Show usage |
 | `dmimu status` | 链路、在线状态、有效位、错误计数 / Link, liveness, valid bits and counters |
+| `dmimu stop` | 主动双帧模式下请求停发，等待 state=6 / Request a pause in active pair mode and check for state 6 |
 | `dmimu show [time_ms] [interval_ms]` | 默认单次，例 `dmimu show 3000 100` / Print once by default or periodically, with angles in degrees |
 | `dmimu reboot` / `dmimu yaw_zero` | 重启 / Reboot, 航向归零 / Zero yaw |
 | `dmimu cali_gyro` / `dmimu cali_accel` | 启动陀螺仪或加速度计标定 / Start gyro or accelerometer calibration |
@@ -38,9 +39,11 @@ Classic CAN uses standard IDs and eight-byte frames. Feedback RIDs 1–4 carry a
 | 22 | CRC-8/SAE-J1850 [1..21], poly `1D`, init / xorout `FF`, no reflection |
 
 - 被动模式依次读取 RID 0–3，分别为加速度、角速度、欧拉角（roll、pitch、yaw，度）、四元数（wxyz）。与请求完全相同的全零应答按回环丢弃。离线且连续六次回环时可自动重启，冷却 2 秒，重启后静默 800 ms 并清空接收缓存。
-- Passive polling cycles through acceleration, gyro, Euler angles and quaternion. An exact echo cannot be distinguished from an all-zero reply. Recovery requires six such requests while offline with polling enabled. It waits 800 ms after reboot and limits restarts to one per two seconds.
-- 单机主动上报会暂停轮询。自动侦测到的主动模式在数据超时后回退。`SetActiveRx(true)` 显式锁定主动接收并关闭轮询。`ActiveRequestStop()` 只在最新 `0x81` 组尾尝试发送，等待 ACK 超时后重新武装。显式模式停止后用 `EnableAutoCycle(true)` 恢复轮询。
-- Active reports suspend polling. Auto-detected mode falls back after silence. Explicit active RX stays enabled until stopped. Stop requests use the latest group boundary and rearm on timeout. Re-enable polling after leaving explicit active RX.
+- Passive polling defaults to acceleration, gyro, Euler angles and quaternion. An exact echo cannot be distinguished from an all-zero reply. Recovery requires six such requests while offline with polling enabled. It waits 800 ms after reboot and limits restarts to one per two seconds.
+- RS485 被动轮询由 `poll_mask` 的低四位选择，位号对应 RID，0 跳过自动请求，`0x06` 只轮询角速度和欧拉角。手动请求与主动上报不受影响。有效角速度帧的收齐时间（微秒）循环写入 `gyro_history_us_[64]`，收到至少一帧后，最新下标为 `(gyro_frame_count_ - 1) % 64`。
+- RS485 passive polling uses one bit per RID. A zero mask skips auto requests and `0x06` selects gyro and Euler only. Manual requests and active reports are independent. The last 64 valid gyro frame timestamps are in `gyro_history_us_` in microseconds.
+- 当 `enable_active_pair=false` 时，自动侦测到主动上报会暂停轮询，数据超时后恢复原有策略。`SetActiveRx(true)` 显式锁定主动接收并关闭轮询。`ActiveRequestStop()` 只在最新 `0x81` 组尾尝试发送，等待 ACK 超时后重新武装。显式模式停止后用 `EnableAutoCycle(true)` 恢复轮询。
+- With `enable_active_pair=false`, detected reports suspend polling until silence. Explicit active RX stays enabled until stopped. Stop requests use the latest group boundary and rearm on timeout. Re-enable polling after leaving explicit active RX.
 - 配置命令和扩展寄存器 `0x20–0x3B` 通过同一命令槽提交。按需依次调用 `EnterSetting()`、`ReadReg32()` / `WriteReg32()`、`ExitSetting()`，每次等待应答。温度来自主动读取 `ExtReg::TEMPERATURE` 的成功应答。
 - Asynchronous commands share one pending slot. Check `GetCmdStatus()` for completion, then consume the matching frame with `GetCmdResult(frame)`. Check `frame.ack` before decoding with `ResultU32` or `ResultF32`. Read register `0x31` to update temperature.
 
@@ -81,11 +84,117 @@ static DMimuRS485 imu_uart(usart2, {.accl_topic_name = "aux_a",
 | `poll_mask` / `poll_interval_ms` | 0x0F / 2 | CAN 轮询位图及帧间隔 / Valid bits to poll and request spacing |
 | `slave_id` | 1 | RS485 从机地址 / Slave address |
 | `retry` / `timeout_ms` | 2 / 15 | 可重试读事务的重试次数、每次超时 / Read retries and per-attempt timeout |
-| `enable_auto_cycle` / `auto_cycle_gap_ms` | true / 2 | 自动轮询及完成后的间隔 / Auto-poll and inter-transaction gap |
+| `enable_auto_cycle` / `auto_cycle_gap_ms` | true / 2 | 被动轮询开关和事务间隔，主动双帧模式复用间隔作为上报周期 / Auto-poll and gap after each transaction, or active pair period in ms |
+| `enable_active_pair` | false | 独占 RS485，主动上报角速度和欧拉角 / Dedicated RS485 gyro and Euler stream |
+| `poll_mask` (RS485) | 0x0F | 位 0 至 3 依次为加速度、角速度、欧拉角、四元数 / Bits 0–3 select acceleration, gyro, Euler and quaternion |
 | `active_stop_timeout_ms` | 100 | 等停止 ACK 的时限 / Stop ACK deadline |
 | `enable_zero_reboot_recovery` | true | 全零应答恢复 / Reboot on repeated zero replies |
 | `baudrate` | 0 | 保留 BSP 配置，正值配置 8N1 / Preserve BSP settings or explicitly set 8N1 |
 | `de_baudrate` | 921600 | 仅在软件 DE 且 baudrate 为 0 时估时 / Timing only for software DE with inherited settings |
+
+### RS485 单机主动双帧模式 / Active gyro and Euler pairs
+
+仅在单机直连、2 Mbps 及以上、设备通信类型为 RS485 时使用。将 `enable_active_pair`
+设为 `true`、`enable_auto_cycle` 设为 `false`，关闭不使用的加速度和四元数 Topic。
+默认关闭此功能。启用后接收线程独占总线，普通命令返回 BUSY，`poll_mask` 不参与主动配置。
+
+#### 选择周期 / Choosing the interval
+
+同一个 `auto_cycle_gap_ms` 在两种模式下的计时起点不同。主动模式每个周期接收一组角速度和欧拉角。被动模式在一笔事务完成后等待指定时间，再请求下一项。若轮询两项，每一项的刷新时间还包括另一项的请求、应答及两次等待。
+
+Active mode sends both measurements once per period. In polling mode the gap starts after each transaction. A two-item poll takes two gaps plus both request and response times.
+
+| `auto_cycle_gap_ms` | 主动模式各 Topic 目标频率 / Target per topic | 验证时相邻组尾间隔 / Accepted interval |
+| --- | --- | --- |
+| 1 | 1000 Hz | 650–1350 µs |
+| 2 | 500 Hz | 1650–2350 µs |
+| 4 | 250 Hz | 3650–4350 µs |
+| 5 | 200 Hz | 4650–5350 µs |
+| 10 | 100 Hz | 9650–10350 µs |
+
+主动模式要求整数 1–1000，超出范围会触发初始化检查。模块参数默认值为 2 ms。要从 1000 Hz 改为 500 Hz，只需把所选 YAML 中的 `auto_cycle_gap_ms` 从 1 改为 2，再重新生成、编译和烧录。控制线程的执行周期独立设置。不要把 `dmimu show` 的打印间隔当作 IMU 的上报周期。
+
+For 500 Hz, set `auto_cycle_gap_ms: 2`, regenerate, build and flash the selected product. The module defaults to 2 ms. Control loop and terminal printing rates are independent of the report rate.
+
+#### 启动与恢复 / Startup and recovery
+
+- `auto_cycle_gap_ms` 为主动上报周期 T，取整数 1–1000 ms。例如 1、2、5 分别对应
+  1000、500、200 Hz。主动模式的有效离线超时至少为两个周期，避免慢速上报时误判离线。
+  In active pair mode, `auto_cycle_gap_ms` sets the report period T (1–1000 ms).
+  The offline timeout is at least 2T. The receiver checks each interval against T ±350 µs.
+- 启动时先监听。连续 4 组完整数据、相邻组尾间隔在目标周期 ±350 µs 内后开始发布。连续 2 s
+  没有字节才尝试设置。依次写入 0x20=1、0x2A=T、0x29=6、0x20=0、0x06=1，
+  检查 ACK 和扩展寄存器返回值。不发 SAVE。共享输出周期及位图会影响同一设备的其他接口。
+- 检测到其他上报配置时，只在校验通过的最新组尾请求停发。串口回调到提交停发的时间
+  保留在 `stop_delay_us`，它不含中断延迟及实际 TX 启动时间。未收到停发 ACK 时不发配置。
+  设置事务合计限时 500 ms，开启后给设备最多 15 s 等待输出，失败后重新监听。
+- 仅接受角速度 RID 1 / 0x80 后接欧拉角 RID 2 / 0x81，收齐间隔不超过 600 µs。
+  两条 Topic 共用第二帧收齐时的本地时间戳。无组序号，无法证明传感器内部同时采样，
+  也无法从积压字节还原线上的到达时间。丢帧不补发。离线只触发通信恢复，不控制电机。
+- 回退时保持电机无法出力。在 state=5 时执行 `dmimu stop`，确认 stop_ack 增加、
+  state=6 且设备停发后，再刷入被动固件。手动暂停只维持到主控重启。被动配置为
+  `enable_active_pair=false`、`enable_auto_cycle=true`、`auto_cycle_gap_ms=1`、
+  `poll_mask=0x06`。
+
+Use a dedicated RS485 link at 2 Mbps or above. Set `enable_active_pair: true` and
+`enable_auto_cycle: false`. The worker accepts four consecutive pairs before publishing.
+If the existing stream differs, it waits for a stop ACK before reconfiguration.
+No settings are saved. Regular commands return BUSY. Disable motor output before
+using `dmimu stop` and check for state 6 before switching to polling firmware.
+
+#### 终端验收与排查 / Terminal checks and troubleshooting
+
+以下输出仅演示 500 Hz 配置的字段。使用 `ramfs: '&ramfs'` 注册终端命令，执行两次 `dmimu status`，记录两次查询相隔的实际秒数。该命令只读取本地快照和计数器，不停发，不查询温度。
+
+Example output for a 500 Hz configuration. Run `dmimu status` twice and measure the elapsed time. It reads local state without interrupting the bus.
+
+```text
+online=1 valid=0x06 RS485 active rx_ok=1006 bad=0 crc_err=0 timeout=0 retry=0 tx_err=0 active_groups=503 recoveries=0
+state=5 fault=0 valid=500 invalid=0 expired=0 offline=0 gyro=500 euler=500 stop_ack=0
+```
+
+- 第一行的 `valid=0x06` 表示角速度和欧拉角都曾收到。`online` 表示最近收到了有效运动数据。`active_groups` 只统计组尾，不能单独证明双帧有效。
+- 第二行的 `valid` 是累计有效组数。两个 Topic 都启用时，`gyro`、`euler` 应随有效组数增长。用两次 `valid` 之差除以间隔秒数估算组率。例如 2 秒内增加 1000 组，约为 500 Hz。
+- `state` 表示当前阶段，`fault` 保留最近故障。`state=5` 且计数持续增加时，历史故障码仍可能非零。若无法恢复，可在调试器中查看 `GetActiveStats()` 的 `failed_rid`、`failed_ack`、`missed_windows`。
+
+The first `valid` is a bitmask. The second counts validated pairs. Divide its increase by elapsed seconds to estimate the rate. Both enabled Topic counters should advance together. A previous fault can remain visible after recovery.
+
+| `state` | 阶段 / Phase | 检查项 / What to check |
+| --- | --- | --- |
+| 1 | 监听 / Listen | 持续杂字节会重置 2 s 静默计时。检查地址、波特率、布线。Check address, baud rate and line noise. |
+| 2 | 停发 / Stop | 等待有效组尾及应答。Check the group tail, DE timing and `stop_ack`. |
+| 3 | 配置 / Configure | 等待设备确认寄存器值。Check the returned register value and ACK. |
+| 4 | 验证 / Verify | 检查温控放行、输出项及周期。Check sensor readiness, frame selection and timing. |
+| 5 | 接收 / Stream | 核对有效组率并观察错误增量。Check rate and changes in error counters. |
+| 6 | 暂停 / Paused | 手动停发已确认。Manual stop acknowledged. Restart the controller to run startup again. |
+
+| `fault` | 含义 / Meaning | 优先检查 / First check |
+| --- | --- | --- |
+| 0 | 无 / None | 观察计数增量 / Counter deltas |
+| 1 / 2 | 链路异常或上报不符 / Link or stream mismatch | CRC、帧顺序、组尾标志、周期 / CRC, order, last-frame flag, interval |
+| 3 / 4 | 停发超时或发送失败 / Stop timeout or TX failure | 总线独占、DE、TX 容量 / Bus ownership, DE, TX capacity |
+| 5 / 6 | 应答超时或异常 / ACK timeout or rejection | 地址、固件、寄存器及返回值 / Address, firmware, RID and reply |
+| 7 / 8 | 验证超时或断流 / Verification timeout or offline | 设备供电、输出条件和接收积压 / Power, output conditions and RX backlog |
+
+#### 主机回放和台架统计 / Host replay and bench counters
+
+在 helm 工程根目录运行主机回放（C++20）。Run the C++20 replay from the helm root.
+
+```sh
+mod=Modules/xiaoshuaijie/DMimu
+lib=Middlewares/Third_Party/LibXR
+g++ -std=c++20 -O1 -DDMIMU_BENCH=1 -I"$mod/tests/mock" -I"$mod" -I"$lib/src/utils" \
+  -isystem "$lib/lib/Eigen" "$mod/tests/replay.cpp" -o /tmp/dmimu-replay
+/tmp/dmimu-replay
+```
+
+回放使用模拟串口和时钟，覆盖七档周期、配置写入与应答、停发后重配、异常周期、离线阈值和被动轮询。实际 DE 波形、DMA 中断延迟和长期丢帧率需上板验证。
+
+The replay uses a simulated UART and clock. It checks configuration, timing, recovery and polling. Measure DE, DMA latency and sustained losses on hardware.
+
+仅台架编译定义 `DMIMU_BENCH=1` 时，`bench_` 从第 2000 次发布开始统计 60 秒。
+使用匹配 ELF 读取，等 `done=1` 后取 `previous-start` 为实测微秒数。间隔直方图
+`bins[i]` 对应 (1000 × T − 501 + i) µs，两端分别包含下溢和上溢。漏组数按周期倍数四舍五入估计。
 
 ## 4. Topic
 
@@ -109,6 +218,67 @@ xrobot source add-source https://xiaoshuaijie.github.io/jie-modules/index.yaml
 xrobot module add xiaoshuaijie/DMimu@same-or-dev
 xrobot setup
 ```
+
+### 已有工程升级 / Updating an existing project
+
+已有 `xrobot.lock` 时，普通 `xrobot setup` 沿用锁定版本。升级本模块前先检查模块目录内的本地改动。以下命令只重新解析 DMimu，但 XRobot 会同步所有产品配置的参数，执行后请核对配置差异。
+
+An existing lock keeps the selected commit. Check for local edits before updating. The named update resolves DMimu and synchronizes parameters across all product configurations.
+
+```sh
+xrobot setup --update xiaoshuaijie/DMimu
+git diff -- xrobot.lock User
+```
+
+### RS485 主动双帧 / Active RS485 pairs
+
+下面的示例使用硬件 DE 和 BSP 已配置的 2 Mbps 串口，目标频率为 500 Hz。若已有 `modules:`，只复制列表项，放在订阅角速度和欧拉角的模块之前。请按实际安装方向设置 `rotation`，示例为单位四元数。
+
+This example uses hardware DE and an existing 2 Mbps UART at a target of 500 Hz. Insert the list item before subscribers. Set the rotation for the actual mounting orientation.
+
+```yaml
+modules:
+  - module: xiaoshuaijie/DMimu
+    id: dmimu
+    args:
+      - uart: usart2
+      - ramfs: '&ramfs'
+      - de_pin: nullptr
+      - param:
+          slave_id: 1
+          retry: 2
+          timeout_ms: 15
+          auto_cycle_gap_ms: 2
+          active_stop_timeout_ms: 100
+          offline_timeout_ms: 250
+          baudrate: 0
+          de_baudrate: 2000000
+          enable_auto_cycle: false
+          enable_zero_reboot_recovery: true
+          accel_in_g: true
+          rotation: '{1.0f, 0.0f, 0.0f, 0.0f}'
+          accl_topic_name: nullptr
+          gyro_topic_name: "dmimu_gyro"
+          euler_topic_name: "dmimu_euler"
+          quat_topic_name: nullptr
+          task_stack_depth: 2560
+          thread_priority: LibXR::Thread::Priority::HIGH
+          cmd_name: "dmimu"
+          poll_mask: 0x06
+          enable_active_pair: true
+```
+
+以 helm 工程的 Debug 配置为例。其他工程请替换产品配置路径和 CMake 预设名。生成文件 `User/xrobot_main.hpp` 由 XRobot 管理。
+
+For the helm Debug build, run the following from the BSP root. Substitute the product path and preset for other boards. XRobot owns the generated header.
+
+```sh
+xrobot gen -c User/helm.yaml
+cmake --preset Debug
+cmake --build --preset Debug
+```
+
+### CAN 和 RS485 被动轮询 / CAN and RS485 polling
 
 索引将仓库 [dm_imu](https://github.com/xiaoshuaijie/dm_imu) 映射为 `xiaoshuaijie/DMimu`。在 `User/xrobot.yaml` 中按需选用以下实例，再运行 `xrobot gen`。 / The index maps the dm_imu repository to `xiaoshuaijie/DMimu`. Add either or both instances to `User/xrobot.yaml`, then run `xrobot gen`.
 
@@ -161,6 +331,8 @@ modules:
           task_stack_depth: 2560
           thread_priority: LibXR::Thread::Priority::HIGH
           cmd_name: "imu485"
+          poll_mask: 0x0F
+          enable_active_pair: false
 ```
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
