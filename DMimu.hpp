@@ -67,7 +67,9 @@ class DMimu
                                    .quat_topic_name = "dmimu_quat",
                                    .task_stack_depth = 2560,
                                    .thread_priority = LibXR::Thread::Priority::HIGH,
-                                   .cmd_name = "dmimu"})
+                                   .cmd_name = "dmimu",
+                                   .poll_mask = 0x0F,
+                                   .enable_active_pair = false})
       : backend_(std::in_place_type<DMimuRS485>, uart, param, de_pin)
   {
     Register(ramfs, param.cmd_name);
@@ -131,6 +133,16 @@ class DMimu
           unsigned(stats.rx_ok), unsigned(stats.rx_bad), unsigned(stats.rx_crc_err),
           unsigned(stats.tx_timeout), unsigned(stats.tx_retry), unsigned(stats.tx_err),
           unsigned(active.groups), unsigned(stats.recoveries));
+      if (active.state != DMimuRS485::State::DISABLED)
+      {
+        Console::Printf<
+            "state=%u fault=%u valid=%u invalid=%u expired=%u offline=%u "
+            "gyro=%u euler=%u stop_ack=%u\r\n">(
+            unsigned(active.state), unsigned(active.fault), unsigned(active.valid_groups),
+            unsigned(active.invalid_groups), unsigned(active.pair_timeouts),
+            unsigned(active.stream_timeouts), unsigned(active.gyro_published),
+            unsigned(active.euler_published), unsigned(active.stop_ack));
+      }
     }
   }
 
@@ -187,6 +199,15 @@ class DMimu
       {
         self->Status();
         return 0;
+      }
+      if (auto* rs = self->GetRS485();
+          rs && std::strcmp(argv[1], "stop") == 0 &&
+          rs->GetActiveStats().state != DMimuRS485::State::DISABLED)
+      {
+        const auto rc = rs->ActiveRequestStop();
+        Console::Printf<"stop request=%d; check status for state=6 (paused)\r\n">(
+            int(rc));
+        return int(rc);
       }
       constexpr struct
       {

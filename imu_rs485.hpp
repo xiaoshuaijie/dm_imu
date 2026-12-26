@@ -110,6 +110,8 @@ class DMimuRS485 : public DMimuOutput
     uint8_t slave_id = 1;
     uint8_t retry = 2;
     uint16_t timeout_ms = 15;
+    /// 被动轮询的事务间隔，或主动双帧上报周期（1–1000 ms）。
+    /// Gap after a poll, or active pair report period (1–1000 ms).
     uint16_t auto_cycle_gap_ms = 2;
     uint16_t active_stop_timeout_ms = 100;
     uint32_t offline_timeout_ms = 250;
@@ -126,6 +128,10 @@ class DMimuRS485 : public DMimuOutput
     size_t task_stack_depth = 2560;
     LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
     const char* cmd_name = "dmimu";
+    // Bit n selects DataRid n for passive polling. Manual requests are independent.
+    uint8_t poll_mask = VALID_ALL;
+    // Dedicated single-device bus. Never fall back to polling, even on failure.
+    bool enable_active_pair = false;
   };
   struct Stats
   {
@@ -133,11 +139,40 @@ class DMimuRS485 : public DMimuOutput
     uint32_t tx_timeout = 0, tx_retry = 0, tx_err = 0, recoveries = 0;
     bool auto_cycle = false;
   };
+  enum class State : uint8_t
+  {
+    DISABLED,
+    LISTEN,
+    STOP,
+    CONFIGURE,
+    VERIFY,
+    STREAM,
+    PAUSED
+  };
+  enum class Fault : uint8_t
+  {
+    NONE,
+    LINK,
+    WRONG_STREAM,
+    STOP_TIMEOUT,
+    TX,
+    ACK_TIMEOUT,
+    BAD_ACK,
+    VERIFY,
+    OFFLINE
+  };
   struct ActiveStats
   {
     uint32_t frames = 0, groups = 0, last_group_frames = 0, last_group_ms = 0;
     uint32_t stop_sent = 0, stop_ack = 0, stop_timeout = 0;
     bool running = false, stop_armed = false, auto_detected = false;
+    State state = State::DISABLED;
+    Fault fault = Fault::NONE;
+    uint8_t failed_rid = 0, failed_ack = 0;
+    uint32_t valid_groups = 0, invalid_groups = 0, pair_timeouts = 0, stream_timeouts = 0;
+    uint32_t gyro_published = 0, euler_published = 0, config_attempts = 0;
+    uint32_t missed_windows = 0, stop_delay_us = 0, recovery_ms = 0;
+    Timestamp gyro_rx_us{}, euler_rx_us{}, last_valid_us{};
   };
 
   explicit DMimuRS485(LibXR::UART& uart, LibXR::GPIO* de_pin = nullptr)
@@ -149,7 +184,10 @@ class DMimuRS485 : public DMimuOutput
   /// Zero baudrate preserves BSP setup. An optional active-high DE is driven in task
   /// context.
   DMimuRS485(LibXR::UART& uart, const Param& param, LibXR::GPIO* de_pin = nullptr)
-      : DMimuOutput(param), uart_(uart), de_(de_pin), cfg_(param)
+      : DMimuOutput(param, param.enable_active_pair ? 2u * param.auto_cycle_gap_ms : 0u),
+        uart_(uart),
+        de_(de_pin),
+        cfg_(param)
   {
     REQUIRE(uart_.read_port_ && uart_.read_port_->Readable());
     REQUIRE(uart_.write_port_ && uart_.write_port_->Writable());
@@ -168,8 +206,14 @@ class DMimuRS485 : public DMimuOutput
           uart_.SetConfig({cfg_.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1});
       REQUIRE(result == Error::OK);
     }
-    stats_.auto_cycle = cfg_.enable_auto_cycle;
+    stats_.auto_cycle = cfg_.enable_auto_cycle && !cfg_.enable_active_pair;
     last_done_ = Now();
+    if (cfg_.enable_active_pair)
+    {
+      REQUIRE(cfg_.auto_cycle_gap_ms >= 1 && cfg_.auto_cycle_gap_ms <= 1000);
+      active_.state = State::LISTEN;
+      last_rx_ms_ = phase_ms_ = last_done_;
+    }
     worker_.Create(this, ThreadFunc, "dmimu_485", cfg_.task_stack_depth,
                    cfg_.thread_priority);
   }
@@ -249,7 +293,7 @@ class DMimuRS485 : public DMimuOutput
   void EnableAutoCycle(bool enable)
   {
     Guard guard(mutex_);
-    stats_.auto_cycle = enable;
+    stats_.auto_cycle = enable && !cfg_.enable_active_pair;
   }
   Error Request(DataRid rid)
   {
@@ -325,6 +369,7 @@ class DMimuRS485 : public DMimuOutput
   Error SetActiveRx(bool enable)
   {
     Guard guard(mutex_);
+    if (cfg_.enable_active_pair) return Error::BUSY;
     if (pending_ || inflight_ || waiting_ || recovering_) return Error::BUSY;
     if (active_.stop_armed) command_status_ = Error::STATE_ERR;
     SetActive(enable, false);
@@ -334,13 +379,28 @@ class DMimuRS485 : public DMimuOutput
   Error ActiveRequestStop()
   {
     Guard guard(mutex_);
+    if (cfg_.enable_active_pair && active_.state != State::STREAM) return Error::BUSY;
+    return ArmStop(true);
+  }
+
+ private:
+  Error ArmStop(bool manual)
+  {
     if (!active_.running) return Error::STATE_ERR;
     if (active_.stop_armed || waiting_) return Error::BUSY;
     result_.reset();
     command_status_ = Error::PENDING;
     active_.stop_armed = true;
+    if (cfg_.enable_active_pair)
+    {
+      pause_on_stop_ = manual;
+      active_.state = State::STOP;
+      phase_ms_ = Now();
+    }
     return Error::OK;
   }
+
+ public:
   ActiveStats GetActiveStats() const
   {
     Guard guard(mutex_);
@@ -420,8 +480,8 @@ class DMimuRS485 : public DMimuOutput
   Error Submit(const Frame& frame, bool retry, bool wait = false)
   {
     Guard guard(mutex_);
-    if (active_.running || recovering_ || waiting_ || pending_ ||
-        (inflight_ && inflight_->frame.data_type == DataType::CMD))
+    if (cfg_.enable_active_pair || active_.running || recovering_ || waiting_ ||
+        pending_ || (inflight_ && inflight_->frame.data_type == DataType::CMD))
       return Error::BUSY;
     if (frame.data_type == DataType::CMD)
     {
@@ -566,8 +626,361 @@ class DMimuRS485 : public DMimuOutput
       ++stats_.rx_bad;
   }
 
+  // DM-IMU-L1 V1.4, appendices D/F. No SAVE, no change to the bus or sensor ranges.
+  // An enable ACK may precede actual output by >10 s during thermal stabilization.
+  static constexpr uint32_t QUIET_MS = 2000, RETRY_MS = 1500, VERIFY_MS = 15000;
+  static constexpr uint32_t PAIR_US = 600, PERIOD_TOLERANCE_US = 350;
+  uint32_t ReportPeriodUs() const { return 1000u * cfg_.auto_cycle_gap_ms; }
+  struct Setting
+  {
+    uint8_t rid;
+    uint32_t value;
+  };
+  static constexpr Setting SETTINGS[] = {
+      {uint8_t(ExtReg::MODE), 1},
+      {uint8_t(ExtReg::REPORT_INTERVAL), 0},  // Filled per instance in PollPair().
+      {uint8_t(ExtReg::OUTPUT_BITMAP),
+       uint8_t(OutputBit::GYRO) | uint8_t(OutputBit::EULER)},
+      {uint8_t(ExtReg::MODE), 0},
+      {uint8_t(CmdRid::ACTIVE_MODE), 1},
+  };
+
+  void ResetPair()
+  {
+    group_size_ = 0;
+    have_gyro_ = false;
+  }
+
+  void Listen(Fault reason)
+  {
+    if (reason == Fault::OFFLINE)
+    {
+      ++active_.stream_timeouts;
+      lost_ms_ = Now();
+      disconnected_ = true;
+    }
+    if (inflight_)
+    {
+      active_.failed_rid = inflight_->frame.rid;
+      Finish(Error::FAILED);
+    }
+    if (active_.stop_armed)
+      command_status_ = reason == Fault::STOP_TIMEOUT ? Error::TIMEOUT : Error::FAILED;
+    SetActive(false, false);
+    active_.state = State::LISTEN;
+    active_.fault = reason;
+    phase_ms_ = Now();
+    good_ = wrong_ = 0;
+    previous_complete_ = false;
+    ResetPair();
+    used_ = 0;
+  }
+
+  void Configure()
+  {
+    active_.state = State::CONFIGURE;
+    ++active_.config_attempts;
+    phase_ms_ = Now();
+    step_ = 0;
+    ResetPair();
+    used_ = 0;
+  }
+
+  void CheckReply(const Frame& f)
+  {
+    const bool stop = (active_.state == State::STOP && stop_sent_) ||
+                      (active_.state == State::LISTEN && stop_unconfirmed_);
+    if (stop ? (f.rid != uint8_t(CmdRid::ACTIVE_MODE) || f.op != Op::WRITE)
+             : (active_.state != State::CONFIGURE || !Matches(f)))
+    {
+      ++stats_.rx_dropped;
+      return;
+    }
+    // Extended writes return the value actually applied.
+    if (f.ack != Ack::SUCCESS ||
+        (Extended(f.rid) && ResultU32(f) != ResultU32(inflight_->frame)))
+    {
+      ++stats_.rx_bad;
+      active_.failed_ack = uint8_t(f.ack);
+      active_.failed_rid = f.rid;
+      Listen(Fault::BAD_ACK);
+      return;
+    }
+    ++stats_.rx_ok;
+    if (stop)
+    {
+      ++active_.stop_ack;
+      stop_unconfirmed_ = false;
+      command_status_ = Error::OK;
+      SetActive(false, false);
+      if (pause_on_stop_)
+        active_.state = State::PAUSED;
+      else
+        Configure();
+      return;
+    }
+    Finish(Error::OK);
+    if (++step_ == std::size(SETTINGS))
+    {
+      active_.state = State::VERIFY;
+      phase_ms_ = Now();
+      good_ = wrong_ = 0;
+      previous_complete_ = false;
+    }
+  }
+
+  uint32_t PollPair(uint32_t now)
+  {
+    ExpirePair(LibXR::Timebase::GetMicroseconds());
+    switch (active_.state)
+    {
+      case State::STREAM:
+        return 1;
+      case State::LISTEN:
+        // Cover the longest previous period (1000 ms) and power-up. Any byte,
+        // including junk or an incomplete header, restarts the silence timer.
+        if (now - last_rx_ms_ < QUIET_MS || now - phase_ms_ < RETRY_MS ||
+            uart_.read_port_->Size())
+          return 10;
+        if (stop_unconfirmed_)
+        {
+          // The sensor may have stopped but its ACK was lost. After silence
+          // retry only the idempotent stop, never configure without its ACK.
+          active_.state = State::STOP;
+          active_.stop_armed = true;
+          phase_ms_ = now;
+          used_ = 0;
+          SendStop();
+          return 10;
+        }
+        Configure();
+        break;
+      case State::STOP:
+        if ((stop_sent_ && now - sent_ >= cfg_.active_stop_timeout_ms) ||
+            now - phase_ms_ >= QUIET_MS)
+        {
+          ++active_.stop_timeout;
+          Listen(Fault::STOP_TIMEOUT);
+        }
+        return 10;
+      case State::VERIFY:
+        if (now - phase_ms_ >= VERIFY_MS) Listen(Fault::VERIFY);
+        return 10;
+      case State::CONFIGURE:
+        break;
+      default:
+        return 20;
+    }
+
+    if (now - phase_ms_ >= 500 || (inflight_ && now - sent_ >= cfg_.timeout_ms))
+    {
+      ++stats_.tx_timeout;
+      Listen(Fault::ACK_TIMEOUT);
+      return 10;
+    }
+    if (inflight_ || uart_.read_port_->Size() || used_) return 1;
+    auto setting = SETTINGS[step_];
+    if (setting.rid == uint8_t(ExtReg::REPORT_INTERVAL))
+      setting.value = cfg_.auto_cycle_gap_ms;
+    Start({{DataType::CMD, cfg_.slave_id, setting.rid, Op::WRITE, Encode(setting.value)},
+           0});
+    if (!inflight_)
+    {
+      active_.failed_rid = setting.rid;
+      Listen(Fault::TX);
+    }
+    return 1;
+  }
+
+  void ExpirePair(Timestamp time)
+  {
+    if (active_.state == State::STREAM &&
+        time - active_.last_valid_us >= uint64_t(offline_ms_) * 1000)
+      Listen(Fault::OFFLINE);
+    if (group_size_ && time - group_start_ > PAIR_US)
+    {
+      ++active_.pair_timeouts;
+      ++active_.invalid_groups;
+      good_ = 0;
+      previous_complete_ = false;
+      ResetPair();
+    }
+  }
+
+  void BadInput()
+  {
+    if (group_size_) ++active_.invalid_groups;
+    ResetPair();
+    good_ = wrong_ = 0;
+    previous_complete_ = false;
+    if (active_.state == State::CONFIGURE) Listen(Fault::LINK);
+    if (active_.state == State::LISTEN && Now() - phase_ms_ >= 250 && !stop_unconfirmed_)
+      active_.fault = Fault::LINK;
+  }
+
+  // Stop only on a fresh, validated group end. The interrupt timestamp follows
+  // UART IDLE (one character) or a DMA boundary. Leave margin for TX setup.
+  void TryStop(bool at_end)
+  {
+    if (stop_sent_ || !at_end || !fresh_rx_ || uart_.read_port_->Size()) return;
+    auto age = LibXR::Timebase::GetMicroseconds() - rx_event_us_;
+    if (age < 20) LibXR::Timebase::DelayMicroseconds(20 - age);
+    age = LibXR::Timebase::GetMicroseconds() - rx_event_us_;
+    if (age > 70 || uart_.read_port_->Size())
+    {
+      ++active_.missed_windows;
+      return;
+    }
+    active_.stop_delay_us = age;
+    SendStop();
+  }
+
+  void SendStop()
+  {
+    const Frame stop{DataType::CMD, cfg_.slave_id, uint8_t(CmdRid::ACTIVE_MODE),
+                     Op::WRITE};
+    if (Transmit(stop) != Error::OK)
+    {
+      Listen(Fault::TX);
+      return;
+    }
+    stop_sent_ = true;
+    stop_unconfirmed_ = true;
+    sent_ = Now();
+    ++active_.stop_sent;
+  }
+
+  bool AcceptPair(const Frame& f, const std::array<float, 4>& v, Timestamp time,
+                  bool at_end)
+  {
+    if (active_.state == State::CONFIGURE)
+    {
+      // The device can start transmitting even if its enable ACK was lost.
+      const bool enabling =
+          inflight_ && inflight_->frame.rid == uint8_t(CmdRid::ACTIVE_MODE);
+      Listen(enabling ? Fault::ACK_TIMEOUT : Fault::LINK);
+      if (enabling) ++stats_.tx_timeout;
+    }
+    if (!active_.running) SetActive(true, true);
+    ++active_.frames;
+    if (!group_size_) group_start_ = time;
+    ++group_size_;
+    if (f.rid == uint8_t(DataRid::GYRO))
+    {
+      active_.gyro_rx_us = time;
+      gyro_history_us_[gyro_frame_count_++ % kGyroHistorySize] = time;
+    }
+    if (f.rid == uint8_t(DataRid::EULER)) active_.euler_rx_us = time;
+    if (f.ack == Ack::GROUP_FRAME)
+    {
+      have_gyro_ = group_size_ == 1 && f.rid == uint8_t(DataRid::GYRO);
+      if (have_gyro_) pending_gyro_ = Vector(v[0], v[1], v[2]);
+      return false;
+    }
+
+    ++active_.groups;
+    active_.last_group_frames = group_size_;
+    active_.last_group_ms = Now();
+    const bool complete =
+        have_gyro_ && group_size_ == 2 && f.rid == uint8_t(DataRid::EULER);
+    ResetPair();
+    if (!complete) ++active_.invalid_groups;
+    if (active_.state == State::STOP)
+    {
+      TryStop(at_end);
+      return false;
+    }
+
+    // Qualify the cadence before accepting a pre-existing or newly enabled stream.
+    const auto period = time - previous_tail_;
+    previous_tail_ = time;
+    const uint32_t target = ReportPeriodUs();
+    const bool on_time = previous_complete_ && period >= target - PERIOD_TOLERANCE_US &&
+                         period <= target + PERIOD_TOLERANCE_US;
+    // Multiple buffered pairs have parse-time spacing, not wire spacing.
+    // Keep publishing in STREAM but require fresh pairs to judge cadence.
+    previous_complete_ = complete && at_end && !backlogged_;
+    if (complete && !previous_complete_)
+    {
+      good_ = wrong_ = 0;
+    }
+    else if (complete && on_time)
+    {
+      wrong_ = 0;
+      if (good_ < 3) ++good_;
+    }
+    else
+    {
+      good_ = 0;
+      if (!complete && active_.state == State::STREAM)
+        wrong_ = 0;
+      else if (wrong_ < 4)
+        ++wrong_;
+    }
+    if (active_.state == State::STREAM && complete && wrong_ >= 4)
+    {
+      Listen(Fault::WRONG_STREAM);
+      return false;
+    }
+    if (active_.state != State::STREAM)
+    {
+      if (wrong_ >= 4 && (active_.fault == Fault::NONE || Now() - phase_ms_ >= RETRY_MS))
+      {
+        if (ArmStop(false) == Error::OK)
+        {
+          active_.fault = Fault::WRONG_STREAM;
+          TryStop(at_end);
+        }
+      }
+      if (good_ < 3) return false;
+      active_.state = State::STREAM;
+      if (disconnected_)
+      {
+        ++stats_.recoveries;
+        active_.recovery_ms = Now() - lost_ms_;
+        disconnected_ = false;
+      }
+    }
+    if (!complete) return false;
+    ++active_.valid_groups;
+    active_.last_valid_us = time;
+    return true;
+  }
+
+  void ReceivePair(const Frame& f, Timestamp time, bool at_end)
+  {
+    std::array<float, 4> v{};
+    {
+      Guard guard(mutex_);
+      if (active_.state == State::PAUSED) return;
+      ExpirePair(time);
+      if (f.data_type == DataType::CMD)
+      {
+        if (group_size_) BadInput();
+        CheckReply(f);
+        return;
+      }
+      if (!IsGroup(f) || !Extract(f, v))
+      {
+        ++stats_.rx_bad;
+        BadInput();
+        return;
+      }
+      ++stats_.rx_ok;
+      if (!AcceptPair(f, v, time, at_end)) return;
+    }
+    StorePair(pending_gyro_, {v[0], v[1], v[2]}, time);
+    Guard guard(mutex_);
+    if (cfg_.gyro_topic_name && *cfg_.gyro_topic_name) ++active_.gyro_published;
+    if (cfg_.euler_topic_name && *cfg_.euler_topic_name) ++active_.euler_published;
+#ifdef DMIMU_BENCH
+    bench_.Record(time, active_, stats_.rx_crc_err, ReportPeriodUs());
+#endif
+  }
+
   void Receive(const Frame& f, Timestamp time, bool at_end)
   {
+    if (cfg_.enable_active_pair) return ReceivePair(f, time, at_end);
     std::array<float, 4> v{};
     {
       Guard guard(mutex_);
@@ -612,6 +1025,9 @@ class DMimuRS485 : public DMimuOutput
         StoreAccel({v[0], v[1], v[2]}, time);
         break;
       case DataRid::GYRO:
+        // Record every valid frame, even when a subscriber misses an update.
+        gyro_history_us_[gyro_frame_count_ % kGyroHistorySize] = time;
+        ++gyro_frame_count_;
         StoreGyro({v[0], v[1], v[2]}, time);
         break;
       case DataRid::EULER:
@@ -625,7 +1041,16 @@ class DMimuRS485 : public DMimuOutput
 
   void Feed(uint8_t byte, bool at_end)
   {
-    if (used_ == 0 && byte != HEADER) return;
+    if (used_ == 0 && byte != HEADER)
+    {
+      if (cfg_.enable_active_pair)
+      {
+        Guard guard(mutex_);
+        ++stats_.rx_dropped;
+        BadInput();
+      }
+      return;
+    }
     rx_[used_++] = byte;
     if (used_ != FRAME_LEN) return;
     const Timestamp time = LibXR::Timebase::GetMicroseconds();
@@ -643,15 +1068,22 @@ class DMimuRS485 : public DMimuOutput
     used_ = rx_.end() - next;
     std::memmove(rx_.data(), rx_.data() + (FRAME_LEN - used_), used_);
     Guard guard(mutex_);
+    if (cfg_.enable_active_pair) BadInput();
     if (rc == Error::CHECK_ERR)
       ++stats_.rx_crc_err;
     else
       ++stats_.rx_bad;
   }
-  void Drain()
+  void Drain(bool queued_before_probe = false)
   {
     uint8_t buf[64];
     size_t remaining = uart_.read_port_->Size();
+    if (cfg_.enable_active_pair && remaining)
+    {
+      last_rx_ms_ = Now();
+      fresh_rx_ = !queued_before_probe && event_size_ == remaining;
+      backlogged_ = !fresh_rx_ || remaining + used_ > 2 * FRAME_LEN;
+    }
     while (remaining)
     {
       const size_t n = std::min(remaining, sizeof(buf));
@@ -671,6 +1103,7 @@ class DMimuRS485 : public DMimuOutput
   {
     Guard guard(mutex_);
     const uint32_t now = Now();
+    if (cfg_.enable_active_pair) return PollPair(now);
     uint32_t wait = 20;
     if (active_.running)
     {
@@ -715,7 +1148,8 @@ class DMimuRS485 : public DMimuOutput
       pending_.reset();
       return 0;
     }
-    if (!stats_.auto_cycle) return wait;
+    const uint8_t mask = cfg_.poll_mask & VALID_ALL;
+    if (!stats_.auto_cycle || !mask) return wait;
     if (cfg_.enable_zero_reboot_recovery && zero_streak_ >= 6 && !IsOnline() &&
         (!reboot_tried_ || now - last_reboot_ >= 2000))
     {
@@ -732,12 +1166,42 @@ class DMimuRS485 : public DMimuOutput
     }
     const auto gap = Until(Now(), last_done_, cfg_.auto_cycle_gap_ms);
     if (gap) return std::min(wait, gap);
+    while (!(mask & (1u << next_))) next_ = (next_ + 1) % 4;
     Start({{DataType::DATA, cfg_.slave_id, next_}, cfg_.retry});
     if (inflight_) next_ = (next_ + 1) % 4;
     return inflight_ ? 0 : 1;
   }
+  static void OnReady(bool in_isr, DMimuRS485* self, Error)
+  {
+    self->rx_event_us_ = LibXR::Timebase::GetMicroseconds();
+    self->event_size_ = self->uart_.read_port_->Size();
+    self->ready_.PostFromCallback(in_isr);
+  }
+
+  void PairWorker()
+  {
+    auto callback = LibXR::ReadOperation::Callback::Create(OnReady, this);
+    LibXR::ReadOperation probe(callback);
+    while (true)
+    {
+      // A timed-out semaphore wait leaves the zero-length read armed.
+      // A probe on queued bytes may call OnReady inline with a stale tail.
+      const bool queued = uart_.read_port_->Size() != 0;
+      if (uart_.Read({nullptr, 0}, probe) != Error::OK)
+      {
+        LibXR::Thread::Sleep(1);
+        continue;
+      }
+      while (ready_.Wait(Poll()) != Error::OK)
+      {
+      }
+      Drain(queued);
+    }
+  }
+
   static void ThreadFunc(DMimuRS485* self)
   {
+    if (self->cfg_.enable_active_pair) return self->PairWorker();
     while (true)
     {
       self->Drain();
@@ -771,11 +1235,62 @@ class DMimuRS485 : public DMimuOutput
   size_t used_ = 0;
   Stats stats_;
   ActiveStats active_;
+#ifdef DMIMU_BENCH
+  // Read only after done == 1. One 60 s window, 1 us bins with under/overflow.
+  struct Bench
+  {
+    Timestamp start{}, previous{};
+    uint32_t groups = 0, gyro = 0, euler = 0, crc = 0, invalid = 0;
+    uint32_t max_us = 0, estimated_missed = 0, done = 0;
+    uint16_t bins[1003]{};
+
+    void Record(Timestamp now, const ActiveStats& a, uint32_t errors, uint32_t period_us)
+    {
+      if (done || a.valid_groups < 2000) return;
+      if (!start)
+      {
+        start = previous = now;
+        groups = a.valid_groups;
+        gyro = a.gyro_published;
+        euler = a.euler_published;
+        crc = errors;
+        invalid = a.invalid_groups;
+        return;
+      }
+      const uint32_t dt = now - previous;
+      previous = now;
+      const uint32_t first = period_us - 501;
+      ++bins[std::clamp(dt, first, period_us + 501) - first];
+      max_us = std::max(max_us, dt);
+      if (dt >= period_us + period_us / 2)
+        estimated_missed += (dt - period_us / 2) / period_us;
+      if (now - start >= 60000000)
+      {
+        groups = a.valid_groups - groups;
+        gyro = a.gyro_published - gyro;
+        euler = a.euler_published - euler;
+        crc = errors - crc;
+        invalid = a.invalid_groups - invalid;
+        done = 1;
+      }
+    }
+  } bench_;
+#endif
+  Vector pending_gyro_{};
+  Timestamp group_start_{}, previous_tail_{}, rx_event_us_{};
+  size_t event_size_ = 0;
+  uint32_t phase_ms_ = 0, last_rx_ms_ = 0, lost_ms_ = 0;
+  uint8_t step_ = 0, good_ = 0, wrong_ = 0;
+  bool have_gyro_ = false, disconnected_ = false, fresh_rx_ = false, backlogged_ = false;
+  bool previous_complete_ = false, stop_unconfirmed_ = false, pause_on_stop_ = false;
   std::optional<Transaction> pending_, inflight_;
   std::optional<Frame> result_;
   Error command_status_ = Error::EMPTY;
   bool echo_seen_ = false;
   bool waiting_ = false, stop_sent_ = false, recovering_ = false, reboot_tried_ = false;
   uint8_t next_ = 0, zero_streak_ = 0;
+  static constexpr uint32_t kGyroHistorySize = 64;
+  volatile uint64_t gyro_history_us_[kGyroHistorySize]{};
+  uint32_t gyro_frame_count_ = 0;
   uint32_t group_size_ = 0, last_active_ = 0, sent_ = 0, last_done_ = 0, last_reboot_ = 0;
 };

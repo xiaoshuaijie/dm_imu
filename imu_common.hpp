@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 
@@ -52,14 +53,14 @@ class DMimuOutput
 
  protected:
   template <typename Param>
-  explicit DMimuOutput(const Param& param)
-      : offline_ms_(param.offline_timeout_ms),
+  explicit DMimuOutput(const Param& param, uint32_t min_offline_ms = 0)
+      : offline_ms_(std::max(param.offline_timeout_ms, min_offline_ms)),
         name_(param.cmd_name && *param.cmd_name ? param.cmd_name : "dmimu"),
         accel_in_g_(param.accel_in_g),
         rotation_(param.rotation)
   {
     const float norm = rotation_.norm();
-    REQUIRE(offline_ms_ && std::isfinite(norm) && norm > 1e-6f);
+    REQUIRE(param.offline_timeout_ms && std::isfinite(norm) && norm > 1e-6f);
     rotation_.normalize();
     if (rotation_.vec().isZero(0))
     {
@@ -86,7 +87,7 @@ class DMimuOutput
                   gyro_);
   }
 
-  void StoreEuler(const Euler& degrees, Timestamp time)
+  Euler TransformEuler(const Euler& degrees) const
   {
     Euler value(degrees.Roll() * DEG_TO_RAD, degrees.Pitch() * DEG_TO_RAD,
                 degrees.Yaw() * DEG_TO_RAD);
@@ -102,7 +103,29 @@ class DMimuOutput
                       2 * std::atan2(q.z(), q.w()));
       }
     }
-    Store(value, time, VALID_EULER, snapshot_.euler, snapshot_.euler_us, euler_);
+    return value;
+  }
+
+  void StoreEuler(const Euler& degrees, Timestamp time)
+  {
+    Store(TransformEuler(degrees), time, VALID_EULER, snapshot_.euler, snapshot_.euler_us,
+          euler_);
+  }
+
+  // Make both fields visible to synchronous snapshot readers before either callback.
+  void StorePair(const Vector& raw, const Euler& degrees, Timestamp time)
+  {
+    Vector gyro = rotation_ * raw;
+    Euler euler = TransformEuler(degrees);
+    {
+      LibXR::Mutex::LockGuard guard(snapshot_mutex_);
+      snapshot_.gyro = gyro;
+      snapshot_.euler = euler;
+      last_us_ = snapshot_.gyro_us = snapshot_.euler_us = time;
+      snapshot_.valid_mask |= VALID_GYRO | VALID_EULER;
+    }
+    if (gyro_) gyro_->Publish(gyro, time);
+    if (euler_) euler_->Publish(euler, time);
   }
 
   bool StoreQuat(Quaternion value, Timestamp time)
