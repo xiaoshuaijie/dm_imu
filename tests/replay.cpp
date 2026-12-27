@@ -122,6 +122,7 @@ void CheckStopAndReconfigure()
   // An existing 1 ms stream must be stopped before writing a 2 ms interval.
   for (int i = 1; i <= 4; i++) PairAt(driver, i * 1000);
   assert(driver.GetActiveStats().state == Driver::State::STOP && uart.writes == 0);
+  Clock::on_delay = [&] { assert(!driver.mutex_.locked); };
   for (bool stale : {true, false})
   {
     QueuePair(uart);
@@ -130,6 +131,7 @@ void CheckStopAndReconfigure()
     driver.Drain(stale);
     if (stale) assert(uart.writes == 0);
   }
+  Clock::on_delay = {};
   Driver::Frame stop;
   assert(uart.writes == 1 &&
          Driver::ParseFrame(uart.frame, 1, stop) == Driver::Error::OK);
@@ -152,8 +154,466 @@ void CheckStopAndReconfigure()
   assert(driver.GetActiveStats().fault == Driver::Fault::ACK_TIMEOUT);
 }
 
+void CheckManualStop(bool resume)
+{
+  UART uart;
+  Clock::us = 0;
+  Driver driver(uart, ActiveParams(1));
+  for (int i = 1; i <= 4; ++i) PairAt(driver, i * 1000);
+  assert(driver.ActiveRequestStop() == Driver::Error::OK);
+  QueuePair(uart);
+  Clock::us += 1000;
+  Driver::OnReady(true, &driver, Driver::Error::OK);
+  driver.Drain();
+  assert(uart.writes == 1 && uart.frame[3] == 6);
+  Clock::us += 100000;
+  driver.Poll();
+  assert(driver.GetCmdStatus() == Driver::Error::TIMEOUT);
+  if (resume)
+  {
+    for (int i = 0; i < 4; ++i) PairAt(driver, Clock::us + 1000);
+    assert(driver.GetActiveStats().state == Driver::State::STREAM);
+    Clock::us += 250000;
+    driver.Poll();
+    assert(driver.GetActiveStats().fault == Driver::Fault::OFFLINE);
+  }
+  Clock::us += 2000000;
+  driver.Poll();
+  Driver::Frame reply;
+  assert(uart.writes == 2 &&
+         Driver::ParseFrame(uart.frame, 1, reply) == Driver::Error::OK);
+  Feed(driver, reply);
+  assert(driver.GetActiveStats().state ==
+         (resume ? Driver::State::CONFIGURE : Driver::State::PAUSED));
+  assert(reply.rid == (resume ? 0x20 : 6));
+}
+
+void CheckQueuedDeadline(bool stream)
+{
+  UART uart;
+  Clock::us = 0;
+  Driver driver(uart, ActiveParams(1));
+  if (stream)
+  {
+    for (int i = 1; i <= 4; ++i) PairAt(driver, i * 1000);
+    QueuePair(uart);
+    Clock::us += 250000;
+  }
+  else
+  {
+    Clock::us = 2000000;
+    driver.Poll();
+    uart.port.queued.insert(uart.port.queued.end(), uart.frame.begin(), uart.frame.end());
+    Clock::us += 15000;
+  }
+  try
+  {
+    driver.PairWorker();
+  }
+  catch (const UART::Idle&)
+  {
+    // Stop at the next empty probe.
+  }
+  assert(!driver.ready_.count && !uart.port.Size());
+  assert(driver.GetActiveStats().fault == Driver::Fault::NONE);
+  if (stream)
+    assert(driver.GetActiveStats().valid_groups == 2);
+  else
+    assert(driver.step_ == 1 && !driver.GetStats().tx_timeout);
+}
+
+void CheckSoftwareDe()
+{
+  UART uart;
+  Clock::us = 0;
+  LibXR::GPIO de;
+  Driver::Param p;
+  p.enable_auto_cycle = false;
+  p.retry = 0;
+  Driver driver(uart, p, &de);
+  Clock::on_delay = [&] { assert(de.high && !driver.mutex_.locked); };
+  LibXR::WriteOperation::Callback* late = nullptr;
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    assert(de.high && !driver.mutex_.locked);
+    assert(driver.GetStats().tx_err == 0);
+    assert(driver.SetActiveRx(true) == Driver::Error::BUSY);
+    late = op.callback;
+    return Driver::Error::OK;
+  };
+  assert(driver.CmdReadActiveReport() == Driver::Error::OK);
+  driver.Poll();
+  assert(driver.GetCmdStatus() == Driver::Error::TIMEOUT && de.high && late);
+  assert(driver.GetStats().tx_err == 1);
+  assert(driver.CmdReadActiveReport() == Driver::Error::BUSY);
+  assert(de.high && uart.writes == 1);
+  Clock::us += 2000;
+  late->run(true, Driver::Error::OK);
+  const auto staged = Clock::us;
+  driver.WorkerPoll();
+  assert(!de.high && de.changed_us == staged + 261 && uart.writes == 1);
+  uart.on_write = [](LibXR::WriteOperation& op)
+  {
+    op.callback->run(false, Driver::Error::OK);
+    return Driver::Error::OK;
+  };
+  assert(driver.CmdReadActiveReport() == Driver::Error::OK);
+  driver.Poll();
+  assert(!de.high && de.changed_us == staged + 522);
+  Clock::on_delay = {};
+
+  // A rejected submission has no completion and must release DE immediately.
+  Clock::us += 15000;
+  driver.Poll();
+  uart.on_write = [](LibXR::WriteOperation&) { return Driver::Error::BUSY; };
+  assert(driver.CmdReadActiveReport() == Driver::Error::OK);
+  const auto before = Clock::us;
+  driver.Poll();
+  assert(driver.GetCmdStatus() == Driver::Error::BUSY && !de.high);
+  assert(Clock::us == before && driver.GetStats().tx_err == 2);
+}
+
+void CheckDeLockout(bool active)
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver::Param p = active ? ActiveParams(1) : Driver::Param{};
+  Driver driver(uart, p, &de);
+  LibXR::WriteOperation::Callback* late = nullptr;
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    assert(de.high && !driver.mutex_.locked);
+    late = op.callback;
+    Clock::us += 3001;  // Include non-integral milliseconds in the hold budget.
+    return Driver::Error::OK;
+  };
+  if (!active)
+  {
+    // Exercise the real blocking API with a simulated worker.
+    driver.completed_.on_wait = [&](uint32_t) { driver.Poll(); };
+    assert(driver.RunCommand(Driver::CmdRid::YAW_ZERO) == Driver::Error::TIMEOUT);
+    assert(driver.completed_.count == 0);
+  }
+  else
+  {
+    Clock::us = 2000000;
+    driver.Poll();
+  }
+  const auto start = de.changed_us;
+  assert(de.high && late && driver.GetStats().de_timeout == 1);
+  driver.WorkerPoll();
+  assert(!de.high && de.changed_us == start + 100000);
+  assert(driver.GetStats().de_fault && driver.GetStats().de_forced_release == 1);
+  late->run(true, Driver::Error::OK);
+  driver.EnableAutoCycle(true);
+  assert(!driver.GetStats().auto_cycle);
+  assert(driver.CmdReadActiveReport() == Driver::Error::BUSY);
+  assert(driver.ActiveRequestStop() == Driver::Error::BUSY);
+  assert(driver.SetActiveRx(true) == Driver::Error::BUSY);
+  Clock::us += 60000000;
+  driver.WorkerPoll();
+  assert(!de.high && uart.writes == 1 && driver.GetStats().de_fault);
+  assert(!driver.completed_.count && driver.GetStats().de_forced_release == 1);
+}
+
+void CheckShortWireBudget()
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver driver(uart, Driver::Param{}, &de);
+  LibXR::WriteOperation::Callback* late = nullptr;
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    late = op.callback;
+    return Driver::Error::OK;
+  };
+  assert(driver.CmdReadActiveReport() == Driver::Error::OK);
+  driver.Poll();
+  assert(late && de.high);
+  Clock::us = 99800;  // Only 200 us remain for a 261 us frame.
+  late->run(false, Driver::Error::OK);
+  driver.WorkerPoll();
+  assert(!de.high && de.changed_us == 100000 && driver.GetStats().de_fault);
+  assert(driver.GetStats().de_forced_release == 1);
+}
+
+void CheckNormalQueue()
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver driver(uart, Driver::Param{}, &de);
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    if (uart.writes == 1) assert(driver.CmdReadActiveReport() == Driver::Error::OK);
+    op.callback->run(false, Driver::Error::OK);
+    return Driver::Error::OK;
+  };
+  Clock::us = 2000;
+  driver.WorkerPoll();
+  Driver::Frame reply;
+  assert(Driver::ParseFrame(uart.frame, 1, reply) == Driver::Error::OK);
+  assert(reply.data_type == Driver::DataType::DATA);
+  reply.data[2] = 0x80;
+  reply.data[3] = 0x3f;
+  Feed(driver, reply);
+  driver.WorkerPoll();
+  assert(Driver::ParseFrame(uart.frame, 1, reply) == Driver::Error::OK);
+  assert(uart.writes == 2 && reply.data_type == Driver::DataType::CMD && reply.rid == 6);
+  Feed(driver, reply);
+  assert(driver.GetCmdStatus() == Driver::Error::OK && !driver.GetStats().de_timeout);
+}
+
+void CheckQueuedCommand(bool late_completion)
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver driver(uart, Driver::Param{}, &de);
+  LibXR::WriteOperation::Callback* late = nullptr;
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    assert(!driver.mutex_.locked &&
+           driver.inflight_->frame.data_type == Driver::DataType::DATA);
+    // A terminal task enters RunCommand during the unlocked DATA write.
+    assert(driver.Submit({Driver::DataType::CMD, 1, uint8_t(Driver::CmdRid::YAW_ZERO),
+                          Driver::Op::WRITE},
+                         false, true) == Driver::Error::OK);
+    late = op.callback;
+    return Driver::Error::OK;
+  };
+  Clock::us = 2000;
+  driver.Poll();
+  assert(late && de.high && driver.completed_.count == 1 && !driver.pending_);
+  assert(driver.GetCmdStatus() == Driver::Error::TIMEOUT);
+  assert(driver.completed_.Wait(0) == Driver::Error::OK);
+  driver.waiting_ = false;
+  driver.EnableAutoCycle(false);
+  if (late_completion) late->run(true, Driver::Error::OK);
+  driver.WorkerPoll();
+  assert(driver.GetStats().de_fault == !late_completion);
+  if (!late_completion) assert(de.changed_us == 102000);
+  Clock::us += 60000000;
+  driver.WorkerPoll();
+  assert(!de.high && uart.writes == 1 && !driver.completed_.count);
+}
+
+void CheckLateStop(bool complete, bool detected)
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver::Param p;
+  p.offline_timeout_ms = 10;
+  Driver driver(uart, p, &de);
+  if (detected)
+    PairAt(driver, 1000);
+  else
+    assert(driver.SetActiveRx(true) == Driver::Error::OK);
+  assert(driver.ActiveRequestStop() == Driver::Error::OK);
+  LibXR::WriteOperation::Callback* late = nullptr;
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    late = op.callback;
+    return Driver::Error::OK;
+  };
+  driver.staged_.on_wait = [&](uint32_t timeout)
+  {
+    assert(!driver.mutex_.locked);
+    if (complete && timeout > 15)
+    {
+      Clock::us += 2000;
+      late->run(true, Driver::Error::OK);
+    }
+  };
+  PairAt(driver, 2000);
+  assert(!de.high && driver.GetStats().de_timeout == 1);
+  if (complete)
+  {
+    uart.port.queued.insert(uart.port.queued.end(), uart.frame.begin(), uart.frame.end());
+    driver.WorkerPoll();
+    driver.Drain();
+    assert(driver.GetCmdStatus() == Driver::Error::OK);
+    assert(driver.GetActiveStats().stop_ack == 1 && !driver.GetActiveStats().running);
+  }
+  else
+  {
+    assert(driver.GetStats().de_fault);
+    assert(driver.GetCmdStatus() == Driver::Error::TIMEOUT);
+  }
+  assert(!driver.GetActiveStats().stop_armed);
+}
+
+void CheckLateRecovery()
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver driver(uart, Driver::Param{}, &de);
+  driver.zero_streak_ = 6;
+  LibXR::WriteOperation::Callback* late = nullptr;
+  uart.on_write = [&](LibXR::WriteOperation& op)
+  {
+    late = op.callback;
+    return Driver::Error::OK;
+  };
+  driver.Poll();
+  assert(late && uart.frame[3] == uint8_t(Driver::CmdRid::REBOOT));
+  late->run(true, Driver::Error::OK);
+  driver.WorkerPoll();
+  assert(!de.high && driver.recovering_ && driver.GetStats().recoveries == 1);
+}
+
+void CheckIdlePreemption(bool stop)
+{
+  UART uart;
+  LibXR::GPIO de;
+  Clock::us = 0;
+  Driver driver(uart, stop ? Driver::Param{} : ActiveParams(1), &de);
+  driver.mutex_.after_unlock = [&]
+  {
+    if (driver.tx_busy_) QueuePair(uart);
+  };
+  if (stop)
+  {
+    assert(driver.SetActiveRx(true) == Driver::Error::OK);
+    assert(driver.ActiveRequestStop() == Driver::Error::OK);
+    PairAt(driver, 1000);
+    assert(driver.GetActiveStats().stop_armed);
+  }
+  else
+  {
+    Clock::us = 2000000;
+    driver.WorkerPoll();
+    assert(!driver.inflight_ && driver.step_ == 0);
+  }
+  assert(de.changed_us == 0 && !uart.writes && !driver.GetStats().tx_err);
+}
+
+void CheckQuietRetryPreemption()
+{
+  UART uart;
+  Clock::us = 0;
+  Driver driver(uart, ActiveParams(1));
+  for (int i = 1; i <= 4; ++i) PairAt(driver, i * 1000);
+  assert(driver.ActiveRequestStop() == Driver::Error::OK);
+  QueuePair(uart);
+  Driver::OnReady(true, &driver, Driver::Error::OK);
+  driver.Drain();
+  Clock::us += 100000;
+  driver.Poll();
+  Clock::us += 2000000;
+  driver.mutex_.after_unlock = [&]
+  {
+    if (driver.tx_busy_) QueuePair(uart);
+  };
+  driver.WorkerPoll();
+  assert(uart.writes == 1 && driver.GetActiveStats().state == Driver::State::LISTEN);
+  assert(driver.stop_unconfirmed_ && !driver.GetActiveStats().stop_armed);
+}
+
+void CheckStopPreemption(bool new_rx)
+{
+  UART uart;
+  Clock::us = 0;
+  Driver driver(uart, ActiveParams(1));
+  for (int i = 1; i <= 4; ++i) PairAt(driver, i * 1000);
+  assert(driver.ActiveRequestStop() == Driver::Error::OK);
+  QueuePair(uart);
+  Clock::us = 5000;
+  Driver::OnReady(true, &driver, Driver::Error::OK);
+  driver.mutex_.after_unlock = [&]
+  {
+    if (!driver.tx_busy_) return;
+    if (new_rx)
+      QueuePair(uart);
+    else
+      Clock::us += 1000;
+  };
+  driver.Drain();
+  driver.mutex_.after_unlock = {};
+  assert(!uart.writes && driver.GetActiveStats().missed_windows == 1);
+  assert(driver.GetActiveStats().stop_armed && !driver.GetStats().tx_err);
+  if (!new_rx) QueuePair(uart);
+  Clock::us += 1000;
+  Driver::OnReady(true, &driver, Driver::Error::OK);
+  driver.Drain();
+  assert(uart.writes == 1 && driver.GetActiveStats().stop_delay_us == 20);
+}
+
+void CheckBusyRxDeadline(bool stopping)
+{
+  UART uart;
+  Clock::us = 0;
+  Driver driver(uart, ActiveParams(1));
+  for (int i = 1; i <= 4; ++i) PairAt(driver, i * 1000);
+  if (stopping)
+  {
+    assert(driver.ActiveRequestStop() == Driver::Error::OK);
+    QueuePair(uart);
+    Driver::OnReady(true, &driver, Driver::Error::OK);
+    driver.Drain();
+  }
+  for (int i = 0; i < (stopping ? 100 : 250); ++i)
+  {
+    Clock::us += 1000;
+    driver.Drain(true);
+    uart.port.queued.push_back(0x55);
+    driver.WorkerPoll();
+  }
+  assert(driver.GetActiveStats().state == Driver::State::LISTEN);
+  assert(driver.GetActiveStats().fault ==
+         (stopping ? Driver::Fault::STOP_TIMEOUT : Driver::Fault::OFFLINE));
+  assert(uart.writes == int(stopping));
+}
+
+#ifdef DMIMU_BENCH
+void CheckGyroHistory()
+{
+  UART first, second;
+  Clock::us = 0;
+  Driver active(first, ActiveParams(1)), passive(second);
+  for (unsigned i = 1; i <= 65; ++i)
+  {
+    PairAt(active, 1000 * i);
+    PairAt(passive, 1000 * i);
+    for (auto* driver : {&active, &passive})
+    {
+      assert(driver->gyro_frame_count_ == i);
+      assert(driver->gyro_history_us_[(i - 1) % 64] == 1000 * i - 120);
+    }
+  }
+}
+#endif
+
 int main()
 {
+#ifdef DMIMU_BENCH
+  CheckGyroHistory();
+#endif
+  CheckManualStop(false);
+  CheckManualStop(true);
+  CheckQueuedDeadline(false);
+  CheckQueuedDeadline(true);
+  CheckSoftwareDe();
+  CheckShortWireBudget();
+  CheckNormalQueue();
+  CheckLateRecovery();
+  CheckQuietRetryPreemption();
+  for (bool variant : {false, true})
+  {
+    CheckDeLockout(variant);
+    CheckQueuedCommand(variant);
+    CheckLateStop(variant, false);
+    CheckLateStop(variant, true);
+    CheckIdlePreemption(variant);
+    CheckStopPreemption(variant);
+    CheckBusyRxDeadline(variant);
+  }
+  puts("PASS DE lockout, command cancellation, late STOP, preemption, busy RX");
+  puts("PASS manual stop recovery, queued deadlines, software DE");
   CheckBacklog();
   CheckStopAndReconfigure();
   for (int ms : {1, 2, 5, 10, 250, 500, 1000}) CheckPeriod(ms);

@@ -40,8 +40,8 @@ Classic CAN uses standard IDs and eight-byte frames. Feedback RIDs 1–4 carry a
 
 - 被动模式依次读取 RID 0–3，分别为加速度、角速度、欧拉角（roll、pitch、yaw，度）、四元数（wxyz）。与请求完全相同的全零应答按回环丢弃。离线且连续六次回环时可自动重启，冷却 2 秒，重启后静默 800 ms 并清空接收缓存。
 - Passive polling defaults to acceleration, gyro, Euler angles and quaternion. An exact echo cannot be distinguished from an all-zero reply. Recovery requires six such requests while offline with polling enabled. It waits 800 ms after reboot and limits restarts to one per two seconds.
-- RS485 被动轮询由 `poll_mask` 的低四位选择，位号对应 RID，0 跳过自动请求，`0x06` 只轮询角速度和欧拉角。手动请求与主动上报不受影响。有效角速度帧的收齐时间（微秒）循环写入 `gyro_history_us_[64]`，收到至少一帧后，最新下标为 `(gyro_frame_count_ - 1) % 64`。
-- RS485 passive polling uses one bit per RID. A zero mask skips auto requests and `0x06` selects gyro and Euler only. Manual requests and active reports are independent. The last 64 valid gyro frame timestamps are in `gyro_history_us_` in microseconds.
+- RS485 被动轮询由 `poll_mask` 的低四位选择，位号对应 RID，0 跳过自动请求，`0x06` 只轮询角速度和欧拉角。手动请求与主动上报不受影响。
+- RS485 passive polling uses one bit per RID. A zero mask skips auto requests and `0x06` selects gyro and Euler only. Manual requests and active reports are independent.
 - 当 `enable_active_pair=false` 时，自动侦测到主动上报会暂停轮询，数据超时后恢复原有策略。`SetActiveRx(true)` 显式锁定主动接收并关闭轮询。`ActiveRequestStop()` 只在最新 `0x81` 组尾尝试发送，等待 ACK 超时后重新武装。显式模式停止后用 `EnableAutoCycle(true)` 恢复轮询。
 - With `enable_active_pair=false`, detected reports suspend polling until silence. Explicit active RX stays enabled until stopped. Stop requests use the latest group boundary and rearm on timeout. Re-enable polling after leaving explicit active RX.
 - 配置命令和扩展寄存器 `0x20–0x3B` 通过同一命令槽提交。按需依次调用 `EnterSetting()`、`ReadReg32()` / `WriteReg32()`、`ExitSetting()`，每次等待应答。温度来自主动读取 `ExtReg::TEMPERATURE` 的成功应答。
@@ -126,9 +126,13 @@ For 500 Hz, set `auto_cycle_gap_ms: 2`, regenerate, build and flash the selected
   没有字节才尝试设置。依次写入 0x20=1、0x2A=T、0x29=6、0x20=0、0x06=1，
   检查 ACK 和扩展寄存器返回值。不发 SAVE。共享输出周期及位图会影响同一设备的其他接口。
 - 检测到其他上报配置时，只在校验通过的最新组尾请求停发。串口回调到提交停发的时间
-  保留在 `stop_delay_us`，它不含中断延迟及实际 TX 启动时间。未收到停发 ACK 时不发配置。
+  保留在 `stop_delay_us`，它不含中断延迟及实际 TX 启动时间。释放互斥锁后在提交前复查
+  20–70 µs 窗口和接收队列，错过窗口则等待下一组。未收到停发 ACK 时不发配置。
   若设备已停发但应答丢失，连续静默 2 s 后只重发停发命令，确认后才继续配置或进入手动暂停。
+  若手动停发超时后重新确认连续 4 组符合目标周期的双帧，恢复发布并撤销旧停发请求。
+  此时如需暂停，请重新执行 `dmimu stop`。
   已积压的双帧不参与周期判定，已进入接收状态时仍按顺序发布有效组。
+  每次先处理一批已排队字节，再检查超时，期间新到的字节留到下一批。
   设置事务合计限时 500 ms，开启后给设备最多 15 s 等待输出，失败后重新监听。
 - 仅接受角速度 RID 1 / 0x80 后接欧拉角 RID 2 / 0x81，收齐间隔不超过 600 µs。
   两条 Topic 共用第二帧收齐时的本地时间戳。无组序号，无法证明传感器内部同时采样，
@@ -142,7 +146,11 @@ Use a dedicated RS485 link at 2 Mbps or above. Set `enable_active_pair: true` an
 `enable_auto_cycle: false`. The worker accepts four consecutive pairs before publishing.
 If the existing stream differs, it waits for a stop ACK before reconfiguration.
 After a lost ACK and two seconds of silence it retries only the stop command.
+If four consecutive pairs confirm the target cadence after a manual stop timeout,
+publishing resumes and the old stop request expires. Run `dmimu stop` again to pause.
 Buffered pairs cannot trigger a rate change based on their parsing timestamps.
+The worker checks deadlines after each bounded RX batch. Before submitting a stop
+at a group tail, it rechecks the 20–70 µs window and the RX queue after unlocking.
 No settings are saved. Regular commands return BUSY. Disable motor output before
 using `dmimu stop` and check for state 6 before switching to polling firmware.
 
@@ -192,9 +200,13 @@ g++ -std=c++20 -O1 -DDMIMU_BENCH=1 -I"$mod/tests/mock" -I"$mod" -I"$lib/src/util
 /tmp/dmimu-replay
 ```
 
-回放使用模拟串口和时钟，覆盖七档周期、配置写入与应答、停发后重配、异常周期、离线阈值和被动轮询。实际 DE 波形、DMA 中断延迟和长期丢帧率需上板验证。
+回放使用模拟串口和时钟，覆盖七档周期、配置应答、停发窗口抢占、持续积压、两级 DE 超时、命令取消、迟到通知与停发 ACK。去掉 `-DDMIMU_BENCH=1` 可验证普通构建。实际 DE 波形、DMA 中断延迟和长期丢帧率需上板验证。
 
-The replay uses a simulated UART and clock. It checks configuration, timing, recovery and polling. Measure DE, DMA latency and sustained losses on hardware.
+The simulated replay covers configuration, stop-window preemption, sustained backlog, both DE deadlines, command cancellation, late callbacks and stop ACKs. Omit `-DDMIMU_BENCH=1` for a normal build. Measure DE, DMA latency and sustained losses on hardware.
+
+仅定义 `DMIMU_BENCH=1` 时，主动和被动路径才记录最近 64 个有效角速度帧的收齐时间（微秒）。先写时间戳再更新计数。收到至少一帧后，可暂停调试器读取 `gyro_history_us_[(gyro_frame_count_ - 1) % 64]`。
+
+Only bench builds retain the last 64 valid gyro timestamps in both modes. After the first frame, halt the target and read `gyro_history_us_[(gyro_frame_count_ - 1) % 64]` for the latest timestamp in microseconds.
 
 仅台架编译定义 `DMIMU_BENCH=1` 时，`bench_` 从第 2000 次发布开始统计 60 秒。
 使用匹配 ELF 读取，等 `done=1` 后取 `previous-start` 为实测微秒数。间隔直方图
@@ -351,6 +363,20 @@ Requires LibXR, Eigen and C++20. Provide at least 24 bytes of TX capacity and pr
 Use `baudrate: 0` and `de_pin: nullptr` to preserve the BSP's hardware DE and baud rate. A positive baudrate explicitly requests UART reconfiguration.
 
 **软件 DE / Software DE**
-为普通 UART 单独配置高有效推挽输出，传入 `de_pin: '&RS485_DE'`，名称需与实际注册的 GPIO 一致。关闭此链路的硬件 DE。保留 BSP 波特率时将 `de_baudrate` 设为真实线速。写入前拉高 DE，驱动接收数据后按 8N1 保持 `ceil(240000000 / baud)` 微秒，再拉低。921600 时约 261 µs。写入失败立即拉低。
+为普通 UART 单独配置高有效推挽输出，传入 `de_pin: '&RS485_DE'`，名称需与实际注册的 GPIO 一致。关闭此链路的硬件 DE。保留 BSP 波特率时将 `de_baudrate` 设为真实线速。写入前拉高 DE，驱动接收数据后按 8N1 保持 `ceil(240000000 / baud)` 微秒，再拉低。921600 时约 261 µs。
 
-Use a dedicated UART with hardware DE disabled and a registered, active-high GPIO output. Set `de_baudrate` to the actual inherited baudrate when `baudrate` is zero. Software DE waits for driver staging and then busy-waits one estimated frame duration. LibXR exposes no wire-complete flag through UART. DMA start latency and preemption affect turnaround. Verify the last stop bit, DE release and the first reply byte on a logic analyzer before deployment.
+驱动拒绝写入时立即拉低 DE。已接纳的写入无法通过等待超时撤销。软件 DE 使用两级保护。
+
+1. 等待驱动通知超过 `timeout_ms`（默认 15 ms）时，`de_timeout` 加一，取消尚未发送的排队请求。等待中的终端命令收到一次 `TIMEOUT`。在总时限内收到迟到通知时，失败立即释放，成功保持一帧后释放。普通主动接收模式从成功释放时开始等待停发 ACK。
+2. 从拉高 DE 开始计算总时限，取 100 ms 与一级时限加一帧线时再加 1 ms 中的较大值。未收到通知或剩余时间不足以发送完整一帧时，工作线程在到期时强制拉低 DE，可能截断该帧。计数 `de_forced_release` 加一并锁定发送，`dmimu status` 显示 `de_fault=1`。
+
+锁定后仍可读取状态和接收数据。新命令、停发和接收模式切换返回 `BUSY`，迟到回调不会解锁。请排查 UART、DMA 和中断，复位主控并重新初始化串口后恢复。时限依赖驱动提交能够返回且工作线程得到调度，实际 GPIO 时序受系统节拍和抢占影响。硬件 DE 不使用这些时限。
+
+Use a dedicated UART with hardware DE disabled and a registered, active-high GPIO output. Set `de_baudrate` to the actual inherited baudrate when `baudrate` is zero. A rejected submission releases DE immediately.
+
+1. A staging wait exceeding `timeout_ms` increments `de_timeout`, cancels unsent requests and wakes a blocked terminal command once with `TIMEOUT`. A late success still gets one frame of hold time within the total limit. In ordinary active RX, the stop ACK timer starts on successful release.
+2. The total limit starts at DE assertion. It is the greater of 100 ms and the staging timeout plus one frame and 1 ms. If completion is missing or a full frame no longer fits, the worker forces DE low at the deadline. This can truncate a frame. The driver increments `de_forced_release` and reports `de_fault=1` in `dmimu status`.
+
+The fault disables transmission. Commands, stop requests and RX mode changes return `BUSY`. Reception and diagnostics remain available. Late callbacks cannot unlock TX. Check UART, DMA and interrupts, then restart the controller to reinitialize the UART. Deadlines assume submission returns and the worker runs. RTOS ticks and preemption affect the physical release time. Hardware DE is unaffected.
+
+LibXR exposes no wire-complete flag through UART. DMA start latency and preemption affect turnaround. Verify the last stop bit, DE release and the first reply byte on a logic analyzer before deployment.

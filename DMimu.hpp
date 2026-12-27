@@ -133,6 +133,12 @@ class DMimu
           unsigned(stats.rx_ok), unsigned(stats.rx_bad), unsigned(stats.rx_crc_err),
           unsigned(stats.tx_timeout), unsigned(stats.tx_retry), unsigned(stats.tx_err),
           unsigned(active.groups), unsigned(stats.recoveries));
+      if (stats.de_timeout || stats.de_fault)
+      {
+        Console::Printf<"de_timeout=%u de_forced_release=%u de_fault=%d\r\n">(
+            unsigned(stats.de_timeout), unsigned(stats.de_forced_release),
+            int(stats.de_fault));
+      }
       if (active.state != DMimuRS485::State::DISABLED)
       {
         Console::Printf<

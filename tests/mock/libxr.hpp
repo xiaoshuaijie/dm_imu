@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 
@@ -38,15 +39,35 @@ enum class ErrorCode
 struct Timebase
 {
   static inline uint64_t us;
+  static inline std::function<void()> on_delay;
   static uint64_t GetMicroseconds() { return us; }
   static uint32_t GetMilliseconds() { return us / 1000; }
-  static void DelayMicroseconds(uint32_t d) { us += d; }
+  static void DelayMicroseconds(uint32_t d)
+  {
+    if (on_delay) on_delay();
+    us += d;
+  }
 };
 struct Mutex
 {
+  bool locked = false;
+  std::function<void()> after_unlock;
+  void Lock()
+  {
+    assert(!locked);
+    locked = true;
+  }
+  void Unlock()
+  {
+    assert(locked);
+    locked = false;
+    if (after_unlock) after_unlock();
+  }
   struct LockGuard
   {
-    LockGuard(Mutex&) {}
+    Mutex& mutex;
+    LockGuard(Mutex& m) : mutex(m) { mutex.Lock(); }
+    ~LockGuard() { mutex.Unlock(); }
   };
 };
 struct Topic
@@ -75,25 +96,39 @@ struct Thread
 };
 struct Semaphore
 {
-  void Post() {}
-  void PostFromCallback(bool) {}
-  ErrorCode Wait(uint32_t = 0) { return ErrorCode::OK; }
+  unsigned count = 0;
+  std::function<void(uint32_t)> on_wait;
+  void Post() { ++count; }
+  void PostFromCallback(bool) { Post(); }
+  ErrorCode Wait(uint32_t timeout = UINT32_MAX)
+  {
+    if (!count && on_wait) on_wait(timeout);
+    if (!count)
+    {
+      assert(timeout != UINT32_MAX);
+      Timebase::us += 1000ULL * timeout;
+      return ErrorCode::TIMEOUT;
+    }
+    --count;
+    return ErrorCode::OK;
+  }
 };
 
 struct ReadOperation
 {
   struct Callback
   {
-    template <class... A>
-    static Callback Create(A...)
+    std::function<void(bool, ErrorCode)> run;
+    template <class F, class T>
+    static Callback Create(F f, T arg)
     {
-      return {};
+      return {[=](bool isr, ErrorCode rc) { f(isr, arg, rc); }};
     }
   };
-  template <class... A>
-  ReadOperation(A...)
-  {
-  }
+  Callback* callback = nullptr;
+  ReadOperation() = default;
+  ReadOperation(Callback& cb) : callback(&cb) {}
+  ReadOperation(Semaphore&, uint32_t) {}
 };
 using WriteOperation = ReadOperation;
 }  // namespace LibXR

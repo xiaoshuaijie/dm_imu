@@ -38,11 +38,13 @@ struct UART
     const uint8_t* p;
     size_t n;
   };
-  ErrorCode Write(Data d, WriteOperation&)
+  std::function<ErrorCode(WriteOperation&)> on_write;
+  ErrorCode Write(Data d, WriteOperation& op)
   {
     assert(d.n == 24);
     memcpy(frame.data(), d.p, 24);
     ++writes;
+    if (on_write) return on_write(op);
     return ErrorCode::OK;
   }
   struct Buffer
@@ -50,8 +52,17 @@ struct UART
     uint8_t* p;
     size_t n;
   };
-  ErrorCode Read(Buffer buf, ReadOperation&)
+  struct Idle
   {
+  };
+  ErrorCode Read(Buffer buf, ReadOperation& op)
+  {
+    if (!buf.n)
+    {
+      if (!port.Size()) throw Idle{};
+      op.callback->run(false, ErrorCode::OK);
+      return ErrorCode::OK;
+    }
     assert(buf.n && buf.n <= port.Size());
     for (size_t i = 0; i < buf.n; ++i)
     {

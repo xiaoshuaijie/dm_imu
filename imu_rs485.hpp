@@ -138,6 +138,8 @@ class DMimuRS485 : public DMimuOutput
     uint32_t rx_ok = 0, rx_bad = 0, rx_crc_err = 0, rx_dropped = 0;
     uint32_t tx_timeout = 0, tx_retry = 0, tx_err = 0, recoveries = 0;
     bool auto_cycle = false;
+    uint32_t de_timeout = 0, de_forced_release = 0;
+    bool de_fault = false;
   };
   enum class State : uint8_t
   {
@@ -196,9 +198,13 @@ class DMimuRS485 : public DMimuOutput
     if (de_)
     {
       de_->Write(false);
+      staged_callback_ = LibXR::WriteOperation::Callback::Create(OnStaged, this);
       const uint32_t baud = cfg_.baudrate ? cfg_.baudrate : cfg_.de_baudrate;
       REQUIRE(baud != 0);
       wire_us_ = (FRAME_LEN * 10ULL * 1000000 + baud - 1) / baud;
+      // Leave at least one extra tick for slow links or long staging waits.
+      de_limit_us_ =
+          std::max<uint32_t>(100000, 1000u * (cfg_.timeout_ms + 1u) + wire_us_);
     }
     if (cfg_.baudrate)
     {
@@ -293,7 +299,7 @@ class DMimuRS485 : public DMimuOutput
   void EnableAutoCycle(bool enable)
   {
     Guard guard(mutex_);
-    stats_.auto_cycle = enable && !cfg_.enable_active_pair;
+    stats_.auto_cycle = enable && !cfg_.enable_active_pair && !stats_.de_fault;
   }
   Error Request(DataRid rid)
   {
@@ -369,8 +375,8 @@ class DMimuRS485 : public DMimuOutput
   Error SetActiveRx(bool enable)
   {
     Guard guard(mutex_);
-    if (cfg_.enable_active_pair) return Error::BUSY;
-    if (pending_ || inflight_ || waiting_ || recovering_) return Error::BUSY;
+    if (cfg_.enable_active_pair || stats_.de_fault) return Error::BUSY;
+    if (pending_ || inflight_ || waiting_ || recovering_ || tx_busy_) return Error::BUSY;
     if (active_.stop_armed) command_status_ = Error::STATE_ERR;
     SetActive(enable, false);
     if (enable) stats_.auto_cycle = false;
@@ -386,6 +392,7 @@ class DMimuRS485 : public DMimuOutput
  private:
   Error ArmStop(bool manual)
   {
+    if (stats_.de_fault || tx_busy_) return Error::BUSY;
     if (!active_.running) return Error::STATE_ERR;
     if (active_.stop_armed || waiting_) return Error::BUSY;
     result_.reset();
@@ -480,8 +487,9 @@ class DMimuRS485 : public DMimuOutput
   Error Submit(const Frame& frame, bool retry, bool wait = false)
   {
     Guard guard(mutex_);
-    if (cfg_.enable_active_pair || active_.running || recovering_ || waiting_ ||
-        pending_ || (inflight_ && inflight_->frame.data_type == DataType::CMD))
+    if (cfg_.enable_active_pair || stats_.de_fault || active_.running || recovering_ ||
+        waiting_ || pending_ || (tx_busy_ && !inflight_) ||
+        (inflight_ && inflight_->frame.data_type == DataType::CMD))
       return Error::BUSY;
     if (frame.data_type == DataType::CMD)
     {
@@ -493,21 +501,146 @@ class DMimuRS485 : public DMimuOutput
     return Error::OK;
   }
 
-  // 下面的状态迁移只由接收线程在持锁时执行，发布 Topic 时已解锁。
-  // Only the worker advances transactions under the lock. Publish outside it.
-  Error Transmit(const Frame& frame)
+  static void OnStaged(bool in_isr, DMimuRS485* self, Error result)
   {
-    const Bytes bytes = BuildFrame(frame);
-    LibXR::WriteOperation op =
-        de_ ? LibXR::WriteOperation(staged_, cfg_.timeout_ms) : LibXR::WriteOperation();
-    if (de_) de_->Write(true);
-    const Error rc = uart_.Write({bytes.data(), bytes.size()}, op);
-    if (de_)
+    self->staged_result_ = result;
+    self->staged_.PostFromCallback(in_isr);
+  }
+
+  uint32_t DeRemainingUs() const
+  {
+    const uint64_t age = LibXR::Timebase::GetMicroseconds() - de_start_us_;
+    return age >= de_limit_us_ ? 0 : de_limit_us_ - age;
+  }
+
+  // The completion semaphore owns the handoff of staged_result_. Never read
+  // the result after a failed wait. Reserve time for the last stop bit.
+  bool ReleaseDe(bool completed)
+  {
+    const uint32_t left = DeRemainingUs();
+    const uint32_t hold = completed && staged_result_ == Error::OK ? wire_us_ : 0;
+    if (hold && left) LibXR::Timebase::DelayMicroseconds(std::min(left, hold));
+    de_->Write(false);
+    return completed && left && left >= hold &&
+           LibXR::Timebase::GetMicroseconds() - de_start_us_ <= de_limit_us_;
+  }
+
+  // Called under mutex_. Only a controller restart can discard both the
+  // outstanding UART request and its callback safely on all backends.
+  void LockOutDe()
+  {
+    ++stats_.de_forced_release;
+    stats_.de_fault = true;
+    stats_.auto_cycle = false;
+    if (active_.stop_armed)
     {
-      // 阻塞写只等到驱动接收数据，随后按独占串口 8N1 线速保持 DE。
-      // A staged write can precede the last stop bit. Hold DE for one 8N1 frame.
-      if (rc == Error::OK) LibXR::Timebase::DelayMicroseconds(wire_us_);
+      command_status_ = Error::TIMEOUT;
+      active_.stop_armed = stop_sent_ = false;
+    }
+    stop_unconfirmed_ = pause_on_stop_ = false;
+  }
+
+  // The first timeout has already completed any terminal transaction. The
+  // second deadline is absolute, including time spent inside Write().
+  void RetireLateTx()
+  {
+    bool completed = false;
+    while (const auto left = DeRemainingUs())
+    {
+      if (staged_.Wait(left / 1000) == Error::OK)
+      {
+        completed = true;
+        break;
+      }
+      // Only a sub-tick tail remains. Keep checking for a late callback.
+      if (left < 1000) LibXR::Timebase::DelayMicroseconds(std::min<uint32_t>(left, 20));
+    }
+    const bool released = ReleaseDe(completed);
+    Guard guard(mutex_);
+    tx_busy_ = false;
+    if (recovering_)
+    {
+      recovering_ = released && staged_result_ == Error::OK;
+      if (recovering_) ++stats_.recoveries;
+    }
+    if (!released)
+      LockOutDe();
+    else if (!cfg_.enable_active_pair && active_.stop_armed)
+    {
+      if (staged_result_ == Error::OK)
+        MarkStopSent();
+      else
+        command_status_ = staged_result_;
+    }
+  }
+
+  uint64_t StopAgeUs() const { return LibXR::Timebase::GetMicroseconds() - rx_event_us_; }
+
+  // Only the worker transmits. Reserve the bus under mutex_, then perform all
+  // GPIO, driver calls and waits outside the lock.
+  Error Transmit(const Frame& frame, bool fresh_stop = false)
+  {
+    if (stats_.de_fault) return Error::BUSY;
+    const Bytes bytes = BuildFrame(frame);
+    const bool require_idle = cfg_.enable_active_pair || active_.running;
+    tx_busy_ = true;
+    mutex_.Unlock();
+    LibXR::WriteOperation op =
+        de_ ? LibXR::WriteOperation(staged_callback_) : LibXR::WriteOperation();
+    if (fresh_stop)
+    {
+      const auto age = StopAgeUs();
+      if (age < 20) LibXR::Timebase::DelayMicroseconds(20 - age);
+    }
+    const bool skip_de = de_ && require_idle &&
+                         ((fresh_stop && StopAgeUs() > 70) || uart_.read_port_->Size());
+    if (de_ && !skip_de)
+    {
+      de_start_us_ = LibXR::Timebase::GetMicroseconds();
+      de_->Write(true);
+    }
+    // Unlocking can wake a higher priority task. Check again immediately
+    // before admission, including any delay in the GPIO backend.
+    const uint64_t age = fresh_stop ? StopAgeUs() : 0;
+    if (skip_de || age > 70 || (require_idle && uart_.read_port_->Size()))
+    {
+      if (de_ && !skip_de) de_->Write(false);
+      mutex_.Lock();
+      tx_busy_ = false;
+      if (active_.running) ++active_.missed_windows;
+      return Error::PENDING;  // Deferred before admission, no callback expected.
+    }
+    Error rc = uart_.Write({bytes.data(), bytes.size()}, op);
+    bool late = false;
+    bool forced = false;
+    if (de_ && rc == Error::OK)
+    {
+      const uint32_t left = DeRemainingUs();
+      rc = staged_.Wait(std::min<uint32_t>(cfg_.timeout_ms, left / 1000));
+      late = rc != Error::OK;
+      if (!late)
+      {
+        rc = staged_result_;
+        forced = !ReleaseDe(true);
+        if (forced) rc = Error::TIMEOUT;
+      }
+    }
+    else if (de_)
+    {
       de_->Write(false);
+    }
+    mutex_.Lock();
+    tx_busy_ = late;
+    if (fresh_stop) active_.stop_delay_us = age;
+    if (late || forced)
+    {
+      ++stats_.de_timeout;
+      if (forced) LockOutDe();
+      // An automatic DATA write can admit a command while mutex_ is released.
+      // Never execute it after an unbounded delay or leave RunCommand waiting.
+      if (pending_ && pending_->frame.data_type == DataType::CMD)
+        CompleteCommand(Error::TIMEOUT);
+      pending_.reset();
     }
     if (rc != Error::OK) ++stats_.tx_err;
     return rc;
@@ -524,15 +657,18 @@ class DMimuRS485 : public DMimuOutput
     inflight_.reset();
     last_done_ = Now();
   }
-  void Start(Transaction tx)
+  Error Start(Transaction tx)
   {
     inflight_ = tx;
     echo_seen_ = false;
     const Error rc = Transmit(tx.frame);
-    if (rc != Error::OK)
+    if (rc == Error::PENDING)
+      inflight_.reset();
+    else if (rc != Error::OK)
       Finish(rc);
     else
       sent_ = Now();
+    return rc;
   }
 
   void SetActive(bool running, bool detected)
@@ -569,12 +705,11 @@ class DMimuRS485 : public DMimuOutput
     {
       const Frame stop{DataType::CMD, cfg_.slave_id,
                        static_cast<uint8_t>(CmdRid::ACTIVE_MODE), Op::WRITE};
-      if (Transmit(stop) == Error::OK)
-      {
-        stop_sent_ = true;
-        sent_ = Now();
-        ++active_.stop_sent;
-      }
+      const auto rc = Transmit(stop);
+      if (rc == Error::OK)
+        MarkStopSent();
+      else if (rc != Error::PENDING)
+        command_status_ = rc;
     }
   }
 
@@ -731,7 +866,13 @@ class DMimuRS485 : public DMimuOutput
 
   uint32_t PollPair(uint32_t now)
   {
-    ExpirePair(LibXR::Timebase::GetMicroseconds());
+    // Drain() has already consumed one snapshot. New arrivals must not
+    // postpone deadlines indefinitely. Only bus access requires silence.
+    const auto time = LibXR::Timebase::GetMicroseconds();
+    if (active_.state == State::STREAM &&
+        time - active_.last_valid_us >= uint64_t(offline_ms_) * 1000)
+      Listen(Fault::OFFLINE);
+    ExpirePair(time);
     switch (active_.state)
     {
       case State::STREAM:
@@ -739,8 +880,8 @@ class DMimuRS485 : public DMimuOutput
       case State::LISTEN:
         // Cover the longest previous period (1000 ms) and power-up. Any byte,
         // including junk or an incomplete header, restarts the silence timer.
-        if (now - last_rx_ms_ < QUIET_MS || now - phase_ms_ < RETRY_MS ||
-            uart_.read_port_->Size())
+        if (stats_.de_fault || uart_.read_port_->Size() || now - last_rx_ms_ < QUIET_MS ||
+            now - phase_ms_ < RETRY_MS)
           return 10;
         if (stop_unconfirmed_)
         {
@@ -782,9 +923,10 @@ class DMimuRS485 : public DMimuOutput
     auto setting = SETTINGS[step_];
     if (setting.rid == uint8_t(ExtReg::REPORT_INTERVAL))
       setting.value = cfg_.auto_cycle_gap_ms;
-    Start({{DataType::CMD, cfg_.slave_id, setting.rid, Op::WRITE, Encode(setting.value)},
-           0});
-    if (!inflight_)
+    const auto rc = Start(
+        {{DataType::CMD, cfg_.slave_id, setting.rid, Op::WRITE, Encode(setting.value)},
+         0});
+    if (rc != Error::PENDING && rc != Error::OK)
     {
       active_.failed_rid = setting.rid;
       Listen(Fault::TX);
@@ -794,9 +936,6 @@ class DMimuRS485 : public DMimuOutput
 
   void ExpirePair(Timestamp time)
   {
-    if (active_.state == State::STREAM &&
-        time - active_.last_valid_us >= uint64_t(offline_ms_) * 1000)
-      Listen(Fault::OFFLINE);
     if (group_size_ && time - group_start_ > PAIR_US)
     {
       ++active_.pair_timeouts;
@@ -823,31 +962,38 @@ class DMimuRS485 : public DMimuOutput
   void TryStop(bool at_end)
   {
     if (stop_sent_ || !at_end || !fresh_rx_ || uart_.read_port_->Size()) return;
-    auto age = LibXR::Timebase::GetMicroseconds() - rx_event_us_;
-    if (age < 20) LibXR::Timebase::DelayMicroseconds(20 - age);
-    age = LibXR::Timebase::GetMicroseconds() - rx_event_us_;
-    if (age > 70 || uart_.read_port_->Size())
-    {
-      ++active_.missed_windows;
-      return;
-    }
-    active_.stop_delay_us = age;
-    SendStop();
+    SendStop(true);
   }
 
-  void SendStop()
+  void MarkStopSent()
+  {
+    stop_sent_ = true;
+    sent_ = Now();
+    ++active_.stop_sent;
+  }
+
+  void SendStop(bool fresh_stop = false)
   {
     const Frame stop{DataType::CMD, cfg_.slave_id, uint8_t(CmdRid::ACTIVE_MODE),
                      Op::WRITE};
-    if (Transmit(stop) != Error::OK)
+    const auto rc = Transmit(stop, fresh_stop);
+    if (rc == Error::PENDING)
     {
+      if (!fresh_stop)
+      {
+        active_.state = State::LISTEN;
+        active_.stop_armed = false;
+      }
+      return;
+    }
+    if (rc != Error::OK)
+    {
+      if (tx_busy_) stop_unconfirmed_ = true;
       Listen(Fault::TX);
       return;
     }
-    stop_sent_ = true;
+    MarkStopSent();
     stop_unconfirmed_ = true;
-    sent_ = Now();
-    ++active_.stop_sent;
   }
 
   bool AcceptPair(const Frame& f, const std::array<float, 4>& v, Timestamp time,
@@ -868,7 +1014,9 @@ class DMimuRS485 : public DMimuOutput
     if (f.rid == uint8_t(DataRid::GYRO))
     {
       active_.gyro_rx_us = time;
-      gyro_history_us_[gyro_frame_count_++ % kGyroHistorySize] = time;
+#ifdef DMIMU_BENCH
+      RecordGyro(time);
+#endif
     }
     if (f.rid == uint8_t(DataRid::EULER)) active_.euler_rx_us = time;
     if (f.ack == Ack::GROUP_FRAME)
@@ -933,6 +1081,8 @@ class DMimuRS485 : public DMimuOutput
         }
       }
       if (good_ < 3) return false;
+      // A qualified stream supersedes any earlier unacknowledged stop.
+      stop_unconfirmed_ = pause_on_stop_ = false;
       active_.state = State::STREAM;
       if (disconnected_)
       {
@@ -1019,15 +1169,17 @@ class DMimuRS485 : public DMimuOutput
         Finish(Error::OK);
       ++stats_.rx_ok;
     }
+    // A synchronous subscriber must not delay the DE deadline.
+    if (tx_busy_) RetireLateTx();
     switch (static_cast<DataRid>(f.rid))
     {
       case DataRid::ACCEL:
         StoreAccel({v[0], v[1], v[2]}, time);
         break;
       case DataRid::GYRO:
-        // Record every valid frame, even when a subscriber misses an update.
-        gyro_history_us_[gyro_frame_count_ % kGyroHistorySize] = time;
-        ++gyro_frame_count_;
+#ifdef DMIMU_BENCH
+        RecordGyro(time);
+#endif
         StoreGyro({v[0], v[1], v[2]}, time);
         break;
       case DataRid::EULER:
@@ -1076,6 +1228,7 @@ class DMimuRS485 : public DMimuOutput
   }
   void Drain(bool queued_before_probe = false)
   {
+    if (tx_busy_) return;
     uint8_t buf[64];
     size_t remaining = uart_.read_port_->Size();
     if (cfg_.enable_active_pair && remaining)
@@ -1116,7 +1269,7 @@ class DMimuRS485 : public DMimuOutput
           stop_sent_ = false;
         }
       }
-      if (active_.auto_detected)
+      if (active_.auto_detected && !stop_sent_)
       {
         const auto left = Until(now, last_active_, offline_ms_);
         if (!left)
@@ -1144,8 +1297,9 @@ class DMimuRS485 : public DMimuOutput
     }
     if (pending_)
     {
-      Start(*pending_);
+      const auto tx = *pending_;
       pending_.reset();
+      Start(tx);
       return 0;
     }
     const uint8_t mask = cfg_.poll_mask & VALID_ALL;
@@ -1156,12 +1310,10 @@ class DMimuRS485 : public DMimuOutput
       zero_streak_ = 0;
       last_reboot_ = now;
       reboot_tried_ = true;
-      if (Transmit({DataType::CMD, cfg_.slave_id, static_cast<uint8_t>(CmdRid::REBOOT),
-                    Op::WRITE}) == Error::OK)
-      {
-        recovering_ = true;
-        ++stats_.recoveries;
-      }
+      const auto rc = Transmit({DataType::CMD, cfg_.slave_id,
+                                static_cast<uint8_t>(CmdRid::REBOOT), Op::WRITE});
+      recovering_ = rc == Error::OK || tx_busy_;
+      if (rc == Error::OK) ++stats_.recoveries;
       return 0;
     }
     const auto gap = Until(Now(), last_done_, cfg_.auto_cycle_gap_ms);
@@ -1178,10 +1330,21 @@ class DMimuRS485 : public DMimuOutput
     self->ready_.PostFromCallback(in_isr);
   }
 
+  uint32_t WorkerPoll()
+  {
+    // Either Drain() or Poll() can submit a write. Only the worker clears
+    // tx_busy_ after a timeout. A late notification belongs to that write.
+    const auto wait = tx_busy_ ? 0 : Poll();
+    if (!tx_busy_) return wait;
+    RetireLateTx();
+    return 0;
+  }
+
   void PairWorker()
   {
     auto callback = LibXR::ReadOperation::Callback::Create(OnReady, this);
     LibXR::ReadOperation probe(callback);
+    uint32_t wait = 0;
     while (true)
     {
       // A timed-out semaphore wait leaves the zero-length read armed.
@@ -1192,10 +1355,15 @@ class DMimuRS485 : public DMimuOutput
         LibXR::Thread::Sleep(1);
         continue;
       }
-      while (ready_.Wait(Poll()) != Error::OK)
+      // Consume an inline notification before evaluating any deadline.
+      while (ready_.Wait(wait) != Error::OK)
       {
+        // An arrival can race a wait timeout. Consume its notification and
+        // drain that batch once before running the timeout checks below.
+        wait = uart_.read_port_->Size() ? 1 : WorkerPoll();
       }
       Drain(queued);
+      wait = WorkerPoll();
     }
   }
 
@@ -1205,7 +1373,7 @@ class DMimuRS485 : public DMimuOutput
     while (true)
     {
       self->Drain();
-      const auto wait = self->Poll();
+      const auto wait = self->WorkerPoll();
       if (self->recovering_)
       {
         LibXR::Thread::Sleep(800);
@@ -1228,14 +1396,29 @@ class DMimuRS485 : public DMimuOutput
   LibXR::GPIO* de_;
   const Param cfg_;
   uint32_t wire_us_ = 0;
+  uint32_t de_limit_us_ = 0;
+  Timestamp de_start_us_{};
   mutable LibXR::Mutex mutex_;
   LibXR::Semaphore ready_, completed_, staged_;
+  LibXR::WriteOperation::Callback staged_callback_;
+  Error staged_result_ = Error::PENDING;
+  bool tx_busy_ = false;
   LibXR::Thread worker_;
   Bytes rx_{};
   size_t used_ = 0;
   Stats stats_;
   ActiveStats active_;
 #ifdef DMIMU_BENCH
+  static constexpr uint32_t kGyroHistorySize = 64;
+  volatile uint64_t gyro_history_us_[kGyroHistorySize]{};
+  volatile uint32_t gyro_frame_count_ = 0;
+  void RecordGyro(Timestamp time)
+  {
+    const uint32_t count = gyro_frame_count_;
+    gyro_history_us_[count % kGyroHistorySize] = time;
+    gyro_frame_count_ = count + 1;
+  }
+
   // Read only after done == 1. One 60 s window, 1 us bins with under/overflow.
   struct Bench
   {
@@ -1289,8 +1472,5 @@ class DMimuRS485 : public DMimuOutput
   bool echo_seen_ = false;
   bool waiting_ = false, stop_sent_ = false, recovering_ = false, reboot_tried_ = false;
   uint8_t next_ = 0, zero_streak_ = 0;
-  static constexpr uint32_t kGyroHistorySize = 64;
-  volatile uint64_t gyro_history_us_[kGyroHistorySize]{};
-  uint32_t gyro_frame_count_ = 0;
   uint32_t group_size_ = 0, last_active_ = 0, sent_ = 0, last_done_ = 0, last_reboot_ = 0;
 };
