@@ -72,14 +72,18 @@ struct Mutex
 };
 struct Topic
 {
+  const char* name;
+  static inline std::function<void(const char*, uint64_t)> on_publish;
   template <class T>
-  static Topic CreateTopic(const char*)
+  static Topic CreateTopic(const char* name)
   {
-    return {};
+    assert(name && *name);
+    return {name};
   }
   template <class T>
-  void Publish(const T&, uint64_t)
+  void Publish(const T&, uint64_t time)
   {
+    if (on_publish) on_publish(name, time);
   }
 };
 struct Thread

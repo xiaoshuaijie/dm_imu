@@ -74,11 +74,16 @@ class DMimuOutput
 
   static uint32_t Now() { return LibXR::Timebase::GetMilliseconds(); }
 
-  void StoreAccel(const Vector& raw, Timestamp time)
+  Vector TransformAccel(const Vector& raw) const
   {
     Vector value = rotation_ * raw;
     if (accel_in_g_) value /= 9.80665f;
-    Store(value, time, VALID_ACCEL, snapshot_.accl, snapshot_.accl_us, accl_);
+    return value;
+  }
+
+  void StoreAccel(const Vector& raw, Timestamp time)
+  {
+    Store(TransformAccel(raw), time, VALID_ACCEL, snapshot_.accl, snapshot_.accl_us, accl_);
   }
 
   void StoreGyro(const Vector& raw, Timestamp time)
@@ -112,28 +117,53 @@ class DMimuOutput
           euler_);
   }
 
-  // Make both fields visible to synchronous snapshot readers before either callback.
-  void StorePair(const Vector& raw, const Euler& degrees, Timestamp time)
+  struct MotionGroup
   {
-    Vector gyro = rotation_ * raw;
-    Euler euler = TransformEuler(degrees);
+    Vector accel, gyro;
+    Euler euler;
+    Quaternion quat;
+  };
+
+  // The worker owns the group. Only transform fields received this cycle,
+  // and commit all of them before any synchronous subscriber runs.
+  void StoreGroup(MotionGroup& group, uint8_t mask, Timestamp time)
+  {
+    if (mask & VALID_ACCEL) group.accel = TransformAccel(group.accel);
+    if (mask & VALID_GYRO) group.gyro = rotation_ * group.gyro;
+    if (mask & VALID_EULER) group.euler = TransformEuler(group.euler);
+    if (mask & VALID_QUAT) group.quat = TransformQuat(group.quat);
     {
       LibXR::Mutex::LockGuard guard(snapshot_mutex_);
-      snapshot_.gyro = gyro;
-      snapshot_.euler = euler;
-      last_us_ = snapshot_.gyro_us = snapshot_.euler_us = time;
-      snapshot_.valid_mask |= VALID_GYRO | VALID_EULER;
+      auto update = [&](uint8_t bit, const auto& value, auto& dest, Timestamp& stamp)
+      {
+        if (!(mask & bit)) return;
+        dest = value;
+        stamp = time;
+      };
+      update(VALID_ACCEL, group.accel, snapshot_.accl, snapshot_.accl_us);
+      update(VALID_GYRO, group.gyro, snapshot_.gyro, snapshot_.gyro_us);
+      update(VALID_EULER, group.euler, snapshot_.euler, snapshot_.euler_us);
+      update(VALID_QUAT, group.quat, snapshot_.quat, snapshot_.quat_us);
+      last_us_ = time;
+      snapshot_.valid_mask |= mask;
     }
-    if (gyro_) gyro_->Publish(gyro, time);
-    if (euler_) euler_->Publish(euler, time);
+    if ((mask & VALID_GYRO) && gyro_) gyro_->Publish(group.gyro, time);
+    if ((mask & VALID_EULER) && euler_) euler_->Publish(group.euler, time);
+    if ((mask & VALID_ACCEL) && accl_) accl_->Publish(group.accel, time);
+    if ((mask & VALID_QUAT) && quat_) quat_->Publish(group.quat, time);
+  }
+
+  Quaternion TransformQuat(Quaternion value) const
+  {
+    value = value * rotation_.conjugate();
+    value.normalize();
+    return value;
   }
 
   bool StoreQuat(Quaternion value, Timestamp time)
   {
     if (!(value.squaredNorm() > 1e-6f)) return false;
-    value = value * rotation_.conjugate();
-    value.normalize();
-    Store(value, time, VALID_QUAT, snapshot_.quat, snapshot_.quat_us, quat_);
+    Store(TransformQuat(value), time, VALID_QUAT, snapshot_.quat, snapshot_.quat_us, quat_);
     return true;
   }
 

@@ -69,7 +69,8 @@ class DMimu
                                    .thread_priority = LibXR::Thread::Priority::HIGH,
                                    .cmd_name = "dmimu",
                                    .poll_mask = 0x0F,
-                                   .enable_active_pair = false})
+                                   .enable_active_pair = false,
+                                   .active_rx_only = false})
       : backend_(std::in_place_type<DMimuRS485>, uart, param, de_pin)
   {
     Register(ramfs, param.cmd_name);
@@ -143,11 +144,14 @@ class DMimu
       {
         Console::Printf<
             "state=%u fault=%u valid=%u invalid=%u expired=%u offline=%u "
-            "gyro=%u euler=%u stop_ack=%u\r\n">(
+            "gyro=%u euler=%u stop_ack=%u config_attempts=%u first_stream_ms=%u "
+            "last_mask=0x%02X\r\n">(
             unsigned(active.state), unsigned(active.fault), unsigned(active.valid_groups),
             unsigned(active.invalid_groups), unsigned(active.pair_timeouts),
             unsigned(active.stream_timeouts), unsigned(active.gyro_published),
-            unsigned(active.euler_published), unsigned(active.stop_ack));
+            unsigned(active.euler_published), unsigned(active.stop_ack),
+            unsigned(active.config_attempts), unsigned(active.first_stream_ms),
+            unsigned(active.last_valid_mask));
       }
     }
   }

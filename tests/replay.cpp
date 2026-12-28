@@ -98,6 +98,232 @@ void QueuePair(UART& uart)
   }
 }
 
+// Exercise the UART queue with variable groups and 64-byte Drain() chunks.
+void Report(Driver& driver, UART& uart, std::initializer_list<int> rids,
+            int corrupt = -1, bool split = false)
+{
+  int index = 0;
+  auto drain = [&] {
+    Driver::OnReady(true, &driver, Driver::Error::OK);
+    driver.Drain();
+    driver.WorkerPoll();
+  };
+  for (int rid : rids)
+  {
+    Driver::Frame f;
+    f.rid = uint8_t(rid);
+    f.ack = ++index == int(rids.size()) ? Driver::Ack::GROUP_LAST : Driver::Ack::GROUP_FRAME;
+    constexpr float values[] = {9.80665f, 0.75f, 90.0f, 1.0f};
+    std::memcpy(f.data.data() + (rid == 3 ? 0 : 8), &values[rid], sizeof(float));
+    auto bytes = Driver::BuildFrame(f);
+    if (rid == corrupt) bytes[Driver::CRC_OFFSET] ^= 1;
+    for (auto b : bytes)
+    {
+      uart.port.queued.push_back(b);
+      if (split && uart.port.Size() == 64)
+      {
+        const auto remaining_us = (rids.size() * Driver::FRAME_LEN - 64) * 5;
+        Clock::us -= remaining_us;  // 2 Mbps 8N1.
+        drain();
+        Clock::us += remaining_us;
+      }
+    }
+  }
+  drain();
+}
+
+void CheckListenOnly(bool split)
+{
+  UART uart;
+  if (split) uart.write_port_ = nullptr;
+  Clock::us = 0;
+  Driver::Param p;
+  p.active_rx_only = true;
+  p.auto_cycle_gap_ms = 1;
+  p.accl_topic_name = nullptr;  // Still capture acceleration in the snapshot.
+  Driver driver(uart, p);
+  driver.EnableAutoCycle(true);
+  assert(!driver.GetStats().auto_cycle);
+  assert(driver.Request(Driver::DataRid::GYRO) == Driver::Error::BUSY);
+  assert(driver.CmdSetActiveReport(true) == Driver::Error::BUSY);
+  assert(driver.CmdReboot() == Driver::Error::BUSY);
+  assert(driver.SetActiveRx(false) == Driver::Error::BUSY);
+  // No silence timer, polling, config or reboot, even with the default retry flags.
+  const auto boot = split ? 41000000ULL : 0ULL;
+  for (Clock::us = 0; Clock::us <= boot; Clock::us += 10000) driver.WorkerPoll();
+  assert(!uart.writes && !driver.IsOnline());
+  for (int i = 1; i <= 4; ++i)
+  {
+    Clock::us = boot + 1000 * i;
+    Report(driver, uart, {0, 1, 2}, -1, split);
+    assert(driver.IsOnline() == (i == 4));
+  }
+  const auto s = driver.GetSnapshot();
+  assert(s.valid_mask == 7 && s.accl_us == Clock::us && s.gyro_us == Clock::us &&
+         s.euler_us == Clock::us && std::abs(s.accl.z() - 1.0f) < 1e-5f);
+  assert(s.gyro.z() == 0.75f && std::abs(s.euler.Yaw() - 1.5707963f) < 1e-5f);
+  const auto start = driver.GetActiveStats();
+  assert(start.state == Driver::State::STREAM && start.first_stream_ms == boot / 1000 + 4);
+  assert(start.last_group_frames == 3 && start.valid_groups == 1);
+  assert(start.gyro_published == 1 && start.euler_published == 1);
+  assert(driver.ActiveRequestStop() == Driver::Error::BUSY);
+  assert(driver.RunCommand(Driver::CmdRid::SAVE) == Driver::Error::BUSY);
+
+  Clock::us += 1000;
+  Report(driver, uart, {0, 1, 2}, 1);
+  assert(driver.GetStats().rx_crc_err == 1);
+  Clock::us += 1000;
+  Report(driver, uart, {0, 1, 1, 2});
+  Clock::us += 1000;
+  Report(driver, uart, {1, 2, 2});
+  Clock::us += 1000;
+  Report(driver, uart, {0, 0, 2});
+  assert(driver.GetActiveStats().valid_groups == 1);
+  assert(driver.GetSnapshot().gyro_us == s.gyro_us);
+  Clock::us += 1000;
+  Report(driver, uart, {1, 2, 0});  // Accept each RID exactly once, in any order.
+  assert(driver.GetActiveStats().valid_groups == 2);
+  Clock::us += 250000;
+  driver.WorkerPoll();
+  assert(driver.GetActiveStats().fault == Driver::Fault::OFFLINE && !driver.IsOnline());
+  Clock::us += 60000000;
+  driver.WorkerPoll();
+  for (int i = 0; i < 4; ++i)
+  {
+    Clock::us += 1000;
+    Report(driver, uart, {0, 1, 2});
+    assert(driver.IsOnline() == (i == 3));
+  }
+  const auto end = driver.GetActiveStats();
+  assert(end.first_stream_ms == start.first_stream_ms && driver.GetStats().recoveries == 1);
+  assert(!uart.writes && !end.stop_sent && !end.config_attempts);
+  for (int i = 0; i < 1000; ++i)
+  {
+    Clock::us += 1000;
+    Report(driver, uart, {0, 1, 2}, -1, split);
+  }
+  const auto sustained = driver.GetActiveStats();
+  assert(sustained.valid_groups == end.valid_groups + 1000 && !uart.writes);
+  assert(sustained.gyro_published == end.gyro_published + 1000 &&
+         sustained.euler_published == end.euler_published + 1000);
+}
+
+void CheckListenOnlyPairs()
+{
+  UART uart;
+  Clock::us = 0;
+  Driver::Param p;
+  p.active_rx_only = true;
+  p.auto_cycle_gap_ms = 1;
+  Driver driver(uart, p);
+  for (int i = 0; i < 4; ++i)
+  {
+    Clock::us += 1000;
+    Report(driver, uart, {1, 2});
+  }
+  assert(driver.IsOnline() && driver.GetSnapshot().valid_mask == 6 && !uart.writes);
+}
+
+void CheckChangingReports(bool all_topics)
+{
+  Clock::us = 0;
+  UART uart;
+  Driver::Param p;
+  p.active_rx_only = true;
+  p.auto_cycle_gap_ms = 1;
+  p.accl_topic_name = all_topics ? "dmimu_accl" : nullptr;
+  p.quat_topic_name = all_topics ? "dmimu_quat" : nullptr;
+  Driver driver(uart, p);
+  const char* names[] = {"dmimu_accl", "dmimu_gyro", "dmimu_euler", "dmimu_quat"};
+  uint8_t published = 0;
+  LibXR::Topic::on_publish = [&](const char* name, uint64_t time)
+  {
+    assert(time == Clock::us);
+    for (unsigned rid = 0; rid < 4; ++rid)
+    {
+      if (std::strcmp(name, names[rid])) continue;
+      assert(!(published & (1u << rid)));
+      published |= 1u << rid;
+      return;
+    }
+    assert(false);
+  };
+  for (int i = 0; i < 3; ++i)
+  {
+    Clock::us += 1000;
+    Report(driver, uart, {0, 1, 2, 3}, -1, true);
+    assert(!published);
+  }
+  unsigned gyros = 0, eulers = 0;
+  auto check = [&](std::initializer_list<int> rids, bool split = false)
+  {
+    const auto before = driver.GetSnapshot();
+    uint8_t mask = 0;
+    for (int rid : rids) mask |= 1u << rid;
+    published = 0;
+    Clock::us += 1000;
+    Report(driver, uart, rids, -1, split);
+    assert(published == (mask & (all_topics ? 0x0f : 0x06)));
+    const auto s = driver.GetSnapshot();
+    assert(s.accl_us == ((mask & 1) ? Clock::us : before.accl_us));
+    assert(s.gyro_us == ((mask & 2) ? Clock::us : before.gyro_us));
+    assert(s.euler_us == ((mask & 4) ? Clock::us : before.euler_us));
+    assert(s.quat_us == ((mask & 8) ? Clock::us : before.quat_us));
+    if (mask & 8) assert(std::abs(s.quat.w() - 1.0f) < 1e-5f);
+    const auto stats = driver.GetActiveStats();
+    gyros += (mask & 2) != 0;
+    eulers += (mask & 4) != 0;
+    assert(stats.gyro_published == gyros && stats.euler_published == eulers);
+    assert(stats.last_valid_mask == mask && stats.state == Driver::State::STREAM);
+    assert(!uart.writes && !stats.config_attempts && !stats.stop_sent);
+  };
+  check({0, 1, 2, 3}, true);
+  check({1, 2});
+  check({0, 1, 2}, true);
+  check({3, 2, 1});
+  check({0});
+  check({1});
+  check({2});
+  check({3});
+  check({0, 1});
+  check({0, 2});
+  check({0, 3});
+  check({1, 3});
+  check({2, 3});
+  check({0, 1, 3});
+  check({0, 2, 3});
+  check({2, 1});
+  check({3, 1, 0, 2});
+  LibXR::Topic::on_publish = {};
+}
+
+void CheckWrongListenOnlyStream()
+{
+  UART uart;
+  Clock::us = 0;
+  auto p = ActiveParams(1);
+  p.active_rx_only = true;  // Receive-only wins even if auto-configuration is set.
+  Driver driver(uart, p);
+  for (int i = 0; i < 8; ++i)
+  {
+    Clock::us += 1000;
+    Report(driver, uart, {1, 1, 2});
+  }
+  assert(driver.GetActiveStats().fault == Driver::Fault::WRONG_STREAM);
+  for (int i = 0; i < 10; ++i)
+  {
+    Clock::us += 2000;
+    Report(driver, uart, {0, 1, 2});
+  }
+  assert(!driver.IsOnline() && !uart.writes);
+  for (int i = 0; i < 4; ++i)
+  {
+    Clock::us += 1000;
+    Report(driver, uart, {0, 1, 2});
+  }
+  assert(driver.IsOnline() && !uart.writes && !driver.GetActiveStats().config_attempts);
+}
+
 void CheckBacklog()
 {
   UART uart;
@@ -590,6 +816,13 @@ void CheckGyroHistory()
 
 int main()
 {
+  CheckListenOnly(false);
+  CheckListenOnly(true);
+  CheckListenOnlyPairs();
+  CheckChangingReports(false);
+  CheckChangingReports(true);
+  CheckWrongListenOnlyStream();
+  puts("PASS all 15 RX-only field sets, topic filtering, split DMA, invalid groups, recovery, zero TX");
 #ifdef DMIMU_BENCH
   CheckGyroHistory();
 #endif

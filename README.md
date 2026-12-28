@@ -42,8 +42,8 @@ Classic CAN uses standard IDs and eight-byte frames. Feedback RIDs 1–4 carry a
 - Passive polling defaults to acceleration, gyro, Euler angles and quaternion. An exact echo cannot be distinguished from an all-zero reply. Recovery requires six such requests while offline with polling enabled. It waits 800 ms after reboot and limits restarts to one per two seconds.
 - RS485 被动轮询由 `poll_mask` 的低四位选择，位号对应 RID，0 跳过自动请求，`0x06` 只轮询角速度和欧拉角。手动请求与主动上报不受影响。
 - RS485 passive polling uses one bit per RID. A zero mask skips auto requests and `0x06` selects gyro and Euler only. Manual requests and active reports are independent.
-- 当 `enable_active_pair=false` 时，自动侦测到主动上报会暂停轮询，数据超时后恢复原有策略。`SetActiveRx(true)` 显式锁定主动接收并关闭轮询。`ActiveRequestStop()` 只在最新 `0x81` 组尾尝试发送，等待 ACK 超时后重新武装。显式模式停止后用 `EnableAutoCycle(true)` 恢复轮询。
-- With `enable_active_pair=false`, detected reports suspend polling until silence. Explicit active RX stays enabled until stopped. Stop requests use the latest group boundary and rearm on timeout. Re-enable polling after leaving explicit active RX.
+- 当 `active_rx_only=false` 且 `enable_active_pair=false` 时，自动侦测到主动上报会暂停轮询，数据超时后恢复原有策略。`SetActiveRx(true)` 显式锁定主动接收并关闭轮询。`ActiveRequestStop()` 只在最新 `0x81` 组尾尝试发送，等待 ACK 超时后重新武装。显式模式停止后用 `EnableAutoCycle(true)` 恢复轮询。
+- With `active_rx_only=false` and `enable_active_pair=false`, detected reports suspend polling until silence. Explicit active RX stays enabled until stopped. Stop requests use the latest group boundary and rearm on timeout. Re-enable polling after leaving explicit active RX.
 - 配置命令和扩展寄存器 `0x20–0x3B` 通过同一命令槽提交。按需依次调用 `EnterSetting()`、`ReadReg32()` / `WriteReg32()`、`ExitSetting()`，每次等待应答。温度来自主动读取 `ExtReg::TEMPERATURE` 的成功应答。
 - Asynchronous commands share one pending slot. Check `GetCmdStatus()` for completion, then consume the matching frame with `GetCmdResult(frame)`. Check `frame.ack` before decoding with `ResultU32` or `ResultF32`. Read register `0x31` to update temperature.
 
@@ -86,11 +86,29 @@ static DMimuRS485 imu_uart(usart2, {.accl_topic_name = "aux_a",
 | `retry` / `timeout_ms` | 2 / 15 | 可重试读事务的重试次数、每次超时 / Read retries and per-attempt timeout |
 | `enable_auto_cycle` / `auto_cycle_gap_ms` | true / 2 | 被动轮询开关和事务间隔，主动双帧模式复用间隔作为上报周期 / Auto-poll and gap after each transaction, or active pair period in ms |
 | `enable_active_pair` | false | 独占 RS485，主动上报角速度和欧拉角 / Dedicated RS485 gyro and Euler stream |
+| `active_rx_only` | false | 只接收设备实际发送的数据组，优先于自动配置和轮询 / Receive variable-length reports without configuring or polling |
 | `poll_mask` (RS485) | 0x0F | 位 0 至 3 依次为加速度、角速度、欧拉角、四元数 / Bits 0–3 select acceleration, gyro, Euler and quaternion |
 | `active_stop_timeout_ms` | 100 | 等停止 ACK 的时限 / Stop ACK deadline |
 | `enable_zero_reboot_recovery` | true | 全零应答恢复 / Reboot on repeated zero replies |
 | `baudrate` | 0 | 保留 BSP 配置，正值配置 8N1 / Preserve BSP settings or explicitly set 8N1 |
 | `de_baudrate` | 921600 | 仅在软件 DE 且 baudrate 为 0 时估时 / Timing only for software DE with inherited settings |
+
+### RS485 已配置设备只收模式 / Preconfigured RS485 sensors
+
+Helm 使用 `active_rx_only: true`，从机 1、2 Mbps、1000 Hz。在 IMU 端增减上报项即可，
+主控根据每帧的 RID 和组尾标志 `0x81` 识别每组 1–4 项，顺序不限。每个 RID 每组只能
+出现一次，整组须在 600 µs 内收齐。启动和断流恢复时立即监听，连续 4 组通过周期验证后发布。
+读写寄存器、停发和重启请求均返回 BUSY。
+
+同组各项共用组尾时间戳。只有本组实际收到且 Topic 名称非空的项才发布。
+`nullptr` 关闭该 Topic，仍可从快照读取收到的值。缺失项保留旧值和原时间戳。
+Helm 云台需要角速度和欧拉角持续更新，可自由增减加速度和四元数。
+
+Set `active_rx_only: true` for a preconfigured sensor. Each group ends at `0x81` and
+can contain any combination of the four motion RIDs. Only newly received fields with
+a configured topic are published. The worker checks four consecutive groups at the
+expected interval before publishing and never transmits, including after a dropout.
+The managed configuration procedure below applies only with `active_rx_only: false`.
 
 ### RS485 单机主动双帧模式 / Active gyro and Euler pairs
 
@@ -168,6 +186,7 @@ state=5 fault=0 valid=500 invalid=0 expired=0 offline=0 gyro=500 euler=500 stop_
 - 第一行的 `valid=0x06` 表示角速度和欧拉角都曾收到。`online` 表示最近收到了有效运动数据。`active_groups` 只统计组尾，不能单独证明双帧有效。
 - 第二行的 `valid` 是累计有效组数。两个 Topic 都启用时，`gyro`、`euler` 应随有效组数增长。用两次 `valid` 之差除以间隔秒数估算组率。例如 2 秒内增加 1000 组，约为 500 Hz。
 - `state` 表示当前阶段，`fault` 保留最近故障。`state=5` 且计数持续增加时，历史故障码仍可能非零。若无法恢复，可在调试器中查看 `GetActiveStats()` 的 `failed_rid`、`failed_ack`、`missed_windows`。
+- `first_stream_ms` 是首次通过验证时的主控运行毫秒数。`config_attempts` 是自动配置次数，只收模式应始终为 0。`last_mask` 表示最近有效组的 RID 位图，位 0–3 依次为加速度、角速度、欧拉角、四元数。第一行的 `valid` 是历史累计位图。
 
 The first `valid` is a bitmask. The second counts validated pairs. Divide its increase by elapsed seconds to estimate the rate. Both enabled Topic counters should advance together. A previous fault can remain visible after recovery.
 
