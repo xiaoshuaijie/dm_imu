@@ -6,6 +6,10 @@
 
 Each static instance runs one CAN or RS485 worker. Both drivers can also be included separately. Keep the driver, hardware objects and name strings alive for the lifetime of the application.
 
+每个实例启动时向配置的 IMU 发送一次重启指令，不等设备应答、不重试。CAN 在启动线程前提交，RS485 在线程开始时提交。RS485 只收模式也会发送这一帧，若串口没有可用的发送端口则跳过。该行为独立于全零应答恢复开关。
+
+Each instance sends one reboot to the configured IMU at startup, without waiting for an ACK or retrying. CAN submits it before starting the worker. RS485 submits it as the worker's first action, including in receive-only mode when TX is available. This is independent of zero-reply recovery.
+
 | RamFS 命令 / Command | 用途 / Action |
 | --- | --- |
 | `dmimu` | 显示帮助 / Show usage |
@@ -97,8 +101,8 @@ static DMimuRS485 imu_uart(usart2, {.accl_topic_name = "aux_a",
 
 Helm 使用 `active_rx_only: true`，从机 1、2 Mbps、1000 Hz。在 IMU 端增减上报项即可，
 主控根据每帧的 RID 和组尾标志 `0x81` 识别每组 1–4 项，顺序不限。每个 RID 每组只能
-出现一次，整组须在 600 µs 内收齐。启动和断流恢复时立即监听，连续 4 组通过周期验证后发布。
-读写寄存器、停发和重启请求均返回 BUSY。
+出现一次，整组须在 600 µs 内收齐。启动重启帧发出后立即监听，连续 4 组通过周期验证后发布。
+运行期间读写寄存器、停发和手动重启请求均返回 BUSY，断流后只监听，不再发送重启指令。
 
 同组各项共用组尾时间戳。只有本组实际收到且 Topic 名称非空的项才发布。
 `nullptr` 关闭该 Topic，仍可从快照读取收到的值。缺失项保留旧值和原时间戳。
@@ -107,7 +111,8 @@ Helm 云台需要角速度和欧拉角持续更新，可自由增减加速度和
 Set `active_rx_only: true` for a preconfigured sensor. Each group ends at `0x81` and
 can contain any combination of the four motion RIDs. Only newly received fields with
 a configured topic are published. The worker checks four consecutive groups at the
-expected interval before publishing and never transmits, including after a dropout.
+expected interval before publishing. After the startup reboot it sends nothing further,
+including after a dropout.
 The managed configuration procedure below applies only with `active_rx_only: false`.
 
 ### RS485 单机主动双帧模式 / Active gyro and Euler pairs
@@ -140,7 +145,7 @@ For 500 Hz, set `auto_cycle_gap_ms: 2`, regenerate, build and flash the selected
   1000、500、200 Hz。主动模式的有效离线超时至少为两个周期，避免慢速上报时误判离线。
   In active pair mode, `auto_cycle_gap_ms` sets the report period T (1–1000 ms).
   The offline timeout is at least 2T. The receiver checks each interval against T ±350 µs.
-- 启动时先监听。连续 4 组完整数据、相邻组尾间隔在目标周期 ±350 µs 内后开始发布。连续 2 s
+- 发送启动重启帧后开始监听。连续 4 组完整数据、相邻组尾间隔在目标周期 ±350 µs 内后开始发布。连续 2 s
   没有字节才尝试设置。依次写入 0x20=1、0x2A=T、0x29=6、0x20=0、0x06=1，
   检查 ACK 和扩展寄存器返回值。不发 SAVE。共享输出周期及位图会影响同一设备的其他接口。
 - 检测到其他上报配置时，只在校验通过的最新组尾请求停发。串口回调到提交停发的时间

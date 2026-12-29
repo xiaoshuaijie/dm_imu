@@ -132,6 +132,61 @@ void Report(Driver& driver, UART& uart, std::initializer_list<int> rids,
   drain();
 }
 
+// The mock thread does not run automatically. Stop at the first empty UART read.
+void StartWorker(Driver& driver)
+{
+  try
+  {
+    Driver::ThreadFunc(&driver);
+  }
+  catch (const UART::Idle&)
+  {
+    assert(!driver.inflight_ && !driver.pending_ && !driver.tx_busy_);
+  }
+}
+
+void CheckStartupReboot()
+{
+  for (bool managed : {false, true})
+  {
+    Clock::us = 0;
+    UART uart;
+    Driver::Param p = managed ? ActiveParams(1) : Driver::Param{};
+    p.slave_id = 7;
+    Driver driver(uart, p);
+    StartWorker(driver);
+    assert(Clock::us == 0 && uart.writes == 1);
+    assert(uart.frame ==
+           Driver::BuildFrame({Driver::DataType::CMD, 7, uint8_t(Driver::CmdRid::REBOOT),
+                               Driver::Op::WRITE}));
+  }
+
+  for (auto result : {Driver::Error::OK, Driver::Error::BUSY, Driver::Error::TIMEOUT})
+  {
+    Clock::us = 0;
+    UART uart;
+    LibXR::GPIO de;
+    Driver::Param p;
+    p.active_rx_only = true;
+    p.de_baudrate = 2000000;
+    uart.on_write = [&](LibXR::WriteOperation& op)
+    {
+      assert(de.high && op.callback);
+      if (result == Driver::Error::BUSY) return result;
+      if (result == Driver::Error::OK) op.callback->run(true, result);
+      return Driver::Error::OK;
+    };
+    Driver driver(uart, p, &de);
+    StartWorker(driver);
+    const bool timeout = result == Driver::Error::TIMEOUT;
+    assert(!de.high && driver.GetStats().de_fault == timeout);
+    assert(Clock::us == (timeout ? 100000u : result == Driver::Error::OK ? 120u : 0u));
+    assert(driver.GetStats().tx_err == unsigned(result != Driver::Error::OK));
+    for (int i = 0; i < 4; ++i) PairAt(driver, Clock::us + 2000);
+    assert(driver.IsOnline() && uart.writes == 1);
+  }
+}
+
 void CheckListenOnly(bool split)
 {
   UART uart;
@@ -140,18 +195,26 @@ void CheckListenOnly(bool split)
   Driver::Param p;
   p.active_rx_only = true;
   p.auto_cycle_gap_ms = 1;
+  p.enable_zero_reboot_recovery = false;
   p.accl_topic_name = nullptr;  // Still capture acceleration in the snapshot.
   Driver driver(uart, p);
+  StartWorker(driver);
+  const int startup_writes = split ? 0 : 1;
+  assert(uart.writes == startup_writes);
+  if (!split)
+    assert(uart.frame ==
+           Driver::BuildFrame({Driver::DataType::CMD, 1, uint8_t(Driver::CmdRid::REBOOT),
+                               Driver::Op::WRITE}));
   driver.EnableAutoCycle(true);
   assert(!driver.GetStats().auto_cycle);
   assert(driver.Request(Driver::DataRid::GYRO) == Driver::Error::BUSY);
   assert(driver.CmdSetActiveReport(true) == Driver::Error::BUSY);
   assert(driver.CmdReboot() == Driver::Error::BUSY);
   assert(driver.SetActiveRx(false) == Driver::Error::BUSY);
-  // No silence timer, polling, config or reboot, even with the default retry flags.
+  // No polling, configuration or further reboots, even with the default retries.
   const auto boot = split ? 41000000ULL : 0ULL;
   for (Clock::us = 0; Clock::us <= boot; Clock::us += 10000) driver.WorkerPoll();
-  assert(!uart.writes && !driver.IsOnline());
+  assert(uart.writes == startup_writes && !driver.IsOnline());
   for (int i = 1; i <= 4; ++i)
   {
     Clock::us = boot + 1000 * i;
@@ -196,14 +259,15 @@ void CheckListenOnly(bool split)
   }
   const auto end = driver.GetActiveStats();
   assert(end.first_stream_ms == start.first_stream_ms && driver.GetStats().recoveries == 1);
-  assert(!uart.writes && !end.stop_sent && !end.config_attempts);
+  assert(uart.writes == startup_writes && !end.stop_sent && !end.config_attempts);
   for (int i = 0; i < 1000; ++i)
   {
     Clock::us += 1000;
     Report(driver, uart, {0, 1, 2}, -1, split);
   }
   const auto sustained = driver.GetActiveStats();
-  assert(sustained.valid_groups == end.valid_groups + 1000 && !uart.writes);
+  assert(sustained.valid_groups == end.valid_groups + 1000 &&
+         uart.writes == startup_writes);
   assert(sustained.gyro_published == end.gyro_published + 1000 &&
          sustained.euler_published == end.euler_published + 1000);
 }
@@ -816,13 +880,17 @@ void CheckGyroHistory()
 
 int main()
 {
+  CheckStartupReboot();
   CheckListenOnly(false);
   CheckListenOnly(true);
+  puts("PASS one startup reboot, RX-only UART, software DE, TX rejection and recovery");
   CheckListenOnlyPairs();
   CheckChangingReports(false);
   CheckChangingReports(true);
   CheckWrongListenOnlyStream();
-  puts("PASS all 15 RX-only field sets, topic filtering, split DMA, invalid groups, recovery, zero TX");
+  puts(
+      "PASS all 15 RX-only field sets, topic filtering, split DMA, invalid groups, "
+      "recovery, no runtime TX");
 #ifdef DMIMU_BENCH
   CheckGyroHistory();
 #endif

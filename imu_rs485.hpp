@@ -132,7 +132,7 @@ class DMimuRS485 : public DMimuOutput
     uint8_t poll_mask = VALID_ALL;
     // Dedicated single-device bus. Never fall back to polling, even on failure.
     bool enable_active_pair = false;
-    // Preconfigured sensor. Accept the RIDs in each group without transmitting.
+    // Preconfigured sensor. No runtime TX after the startup reboot.
     bool active_rx_only = false;
   };
   struct Stats
@@ -200,16 +200,14 @@ class DMimuRS485 : public DMimuOutput
     REQUIRE(uart_.read_port_ && uart_.read_port_->Readable());
     if (!cfg_.active_rx_only)
     {
-      REQUIRE(uart_.write_port_ && uart_.write_port_->Writable());
-      REQUIRE(uart_.write_port_->Capacity() >= FRAME_LEN);
+      REQUIRE(CanWriteFrame());
       REQUIRE(cfg_.timeout_ms && cfg_.active_stop_timeout_ms);
     }
     if (de_) de_->Write(false);
-    if (de_ && !cfg_.active_rx_only)
+    if (de_ && CanWriteFrame())
     {
       staged_callback_ = LibXR::WriteOperation::Callback::Create(OnStaged, this);
       const uint32_t baud = cfg_.baudrate ? cfg_.baudrate : cfg_.de_baudrate;
-      REQUIRE(baud != 0);
       wire_us_ = (FRAME_LEN * 10ULL * 1000000 + baud - 1) / baud;
       // Leave at least one extra tick for slow links or long staging waits.
       de_limit_us_ =
@@ -589,13 +587,24 @@ class DMimuRS485 : public DMimuOutput
 
   uint64_t StopAgeUs() const { return LibXR::Timebase::GetMicroseconds() - rx_event_us_; }
 
-  // Only the worker transmits. Reserve the bus under mutex_, then perform all
-  // GPIO, driver calls and waits outside the lock.
+  bool CanWriteFrame() const
+  {
+    return (!de_ || cfg_.baudrate || cfg_.de_baudrate) && uart_.write_port_ &&
+           uart_.write_port_->Writable() && uart_.write_port_->Capacity() >= FRAME_LEN;
+  }
+
+  // Only the worker transmits. Runtime commands stay disabled in RX-only mode.
   Error Transmit(const Frame& frame, bool fresh_stop = false)
   {
     if (cfg_.active_rx_only || stats_.de_fault) return Error::BUSY;
+    return WriteFrame(frame, cfg_.enable_active_pair || active_.running, fresh_stop);
+  }
+
+  // Reserve the bus under mutex_, then perform GPIO, driver calls and waits
+  // outside the lock.
+  Error WriteFrame(const Frame& frame, bool require_idle = false, bool fresh_stop = false)
+  {
     const Bytes bytes = BuildFrame(frame);
-    const bool require_idle = cfg_.enable_active_pair || active_.running;
     tx_busy_ = true;
     mutex_.Unlock();
     LibXR::WriteOperation op =
@@ -1427,6 +1436,15 @@ class DMimuRS485 : public DMimuOutput
 
   static void ThreadFunc(DMimuRS485* self)
   {
+    // First action after initialization, before polling or listening. Reboot
+    // may not produce an ACK, so never queue retries or wait for a reply.
+    if (self->CanWriteFrame())
+    {
+      Guard guard(self->mutex_);
+      self->WriteFrame({DataType::CMD, self->cfg_.slave_id, uint8_t(CmdRid::REBOOT),
+                        Op::WRITE});
+    }
+    if (self->tx_busy_) self->RetireLateTx();
     if (self->GroupedRx()) return self->PairWorker();
     while (true)
     {

@@ -99,6 +99,7 @@ class DMimuCAN : public DMimuOutput
     bus_.Register(LibXR::CAN::Callback::Create(RxCallback, this),
                   LibXR::CAN::Type::STANDARD, LibXR::CAN::FilterMode::ID_RANGE,
                   param.mst_id, param.mst_id);
+    Reboot();
     worker_.Create(this, ThreadFunc, "dmimu_can", param.task_stack_depth,
                    param.thread_priority);
   }
